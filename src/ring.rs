@@ -36,6 +36,10 @@ pub(super) struct Ring {
     arcs: Vec<(f32, Jump)>,
     outer: Vec<(f32, Jump)>,
     pub(super) progress: f32,
+    pub(super) unroll: f32,
+    pub(super) first: usize,
+    pub(super) cap: usize,
+    bars: Vec<(RECT, Jump)>,
 }
 impl Drop for Ring {
     fn drop(&mut self) {
@@ -77,10 +81,18 @@ unsafe fn centered(dc: HDC, x: i32, y: i32, width: i32, t: &str, ink: u32, sz: i
 }
 impl Ring {
     pub(super) fn clear(&mut self) {
+        self.bars.clear();
         self.arcs.clear();
         self.outer.clear();
     }
     pub(super) fn target(&self, p: POINT) -> Option<Jump> {
+        if self.unroll > 0. {
+            return self
+                .bars
+                .iter()
+                .find(|(r, _)| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom)
+                .map(|(_, j)| *j);
+        }
         if self.arcs.is_empty() {
             return None;
         }
@@ -144,9 +156,62 @@ impl Ring {
             return;
         }
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        // Confine moving arcs to the visualization panel.
+        use windows_sys::Win32::Graphics::GdiPlus::{CombineModeIntersect, GdipSetClipRectI};
+        GdipSetClipRectI(
+            g,
+            area.left + origin.x,
+            area.top + origin.y,
+            area.right - area.left,
+            area.bottom - area.top,
+            CombineModeIntersect,
+        );
         let sum = blocks.iter().map(|n| n.bytes as f64).sum::<f64>().max(1.);
         let layered = !f.layer.is_empty();
-        let draw_arc = |start: f32, sweep: f32, mid: f32, width: f32, tint: u32, lift: f32| {
+        let t = self.unroll;
+        let mut ranks = Vec::new();
+        if t > 0. {
+            for (j, n) in f
+                .children
+                .iter()
+                .enumerate()
+                .skip(self.first)
+                .take(self.cap)
+            {
+                if n.bytes > 0 {
+                    ranks.push((Jump::Child(j), n, color(j)));
+                }
+            }
+            let room = self.cap.saturating_sub(ranks.len()).min(8);
+            for (k, (_, n)) in f.layer.iter().enumerate().take(room) {
+                ranks.push((Jump::Nested(k), n, branch(f, k)));
+            }
+        }
+        let gap = ((area.bottom - area.top - 18) / ranks.len().max(1) as i32).clamp(24, 72);
+        let height = (gap - 29).clamp(6, 24);
+        let max = ranks
+            .iter()
+            .map(|(_, n, _)| n.bytes)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let span = area.right - area.left - 36;
+        let bar = |index: usize| {
+            let len = (span as f64 * ranks[index].1.bytes as f64 / max as f64).round() as i32;
+            rect(
+                area.left + 18,
+                area.top + 8 + index as i32 * gap + 23,
+                len.max(2),
+                height,
+            )
+        };
+        let draw_arc = |start: f32,
+                        sweep: f32,
+                        mid: f32,
+                        width: f32,
+                        tint: u32,
+                        lift: f32,
+                        action: Option<Jump>| {
             if sweep <= 0.01 {
                 return;
             }
@@ -156,23 +221,46 @@ impl Ring {
                 (135. / radius).min(sweep * 0.21)
             };
             let mut pen = nil();
-            let r = mid * radius + lift * 0.5;
-            if GdipCreatePen1(
-                0xff000000 | tint,
-                radius * width + lift,
-                UnitPixel,
-                &mut pen,
-            ) == 0
-            {
+            let mut r = mid * radius + lift * 0.5;
+            let mut weight = radius * width + lift;
+            let mut angle = start - 90. + gap / 2.;
+            let mut arc = sweep - gap;
+            let mut cx = x as f32;
+            let mut cy = y as f32;
+            if t > 0. {
+                if t >= 0.997 {
+                    return;
+                }
+                if let Some(i) = ranks.iter().position(|(j, _, _)| Some(*j) == action) {
+                    // Straighten the arc about its midpoint, preserving its length
+                    // until it reaches the proportional destination bar.
+                    let dest = bar(i);
+                    let theta = ((start + sweep * 0.5 + 180.).rem_euclid(360.) - 180.).to_radians();
+                    let length = r * arc.to_radians();
+                    let px = cx + r * theta.sin();
+                    let py = cy - r * theta.cos();
+                    let phi = theta * (1. - t);
+                    arc *= 1. - t;
+                    let extent = (dest.right - dest.left) as f32;
+                    r = (length + (extent - length) * t) / arc.to_radians().max(0.00001);
+                    cx = px + ((dest.left + dest.right) as f32 * 0.5 - px) * t - r * phi.sin();
+                    cy = py + ((dest.top + dest.bottom) as f32 * 0.5 - py) * t + r * phi.cos();
+                    angle = phi.to_degrees() - 90. - arc * 0.5;
+                    weight += (height as f32 - weight) * t;
+                } else {
+                    weight *= 1. - t;
+                }
+            }
+            if GdipCreatePen1(0xff000000 | tint, weight, UnitPixel, &mut pen) == 0 {
                 GdipDrawArc(
                     g,
                     pen,
-                    (x + origin.x) as f32 - r,
-                    (y + origin.y) as f32 - r,
+                    cx + origin.x as f32 - r,
+                    cy + origin.y as f32 - r,
                     r * 2.,
                     r * 2.,
-                    start - 90. + gap / 2.,
-                    sweep - gap,
+                    angle,
+                    arc,
                 );
                 GdipDeletePen(pen);
             }
@@ -207,6 +295,7 @@ impl Ring {
                 if layered { 0.28 } else { 0.42 },
                 tint,
                 if active { 4. } else { 0. },
+                Some(action),
             );
             if layered {
                 let mut cursor = start;
@@ -236,6 +325,7 @@ impl Ring {
                         } else {
                             0.
                         },
+                        Some(cmd),
                     );
                     self.outer.push((next, cmd));
                     cursor = next;
@@ -248,6 +338,7 @@ impl Ring {
                         0.2,
                         0x586677,
                         if active { 3. } else { 0. },
+                        None,
                     );
                     self.outer.push((end, action));
                 }
@@ -268,6 +359,66 @@ impl Ring {
         }
         GdipDeleteGraphics(g);
         SetViewportOrgEx(dc, origin.x, origin.y, nil());
+        if t > 0. {
+            if t >= 0.997 {
+                let card = colors()[1];
+                for (i, &(action, n, tint)) in ranks.iter().enumerate() {
+                    let r = bar(i);
+                    let row = rect(r.left - 6, r.top - 23, span + 12, gap);
+                    let active = hover == Some(action);
+                    if active {
+                        fill(dc, row, colors()[5], 5);
+                    }
+                    let label = if let Jump::Nested(k) = action {
+                        format!("{}  ›  {}", f.children[f.layer[k].0].name, n.name)
+                    } else {
+                        n.name.clone()
+                    };
+                    text(
+                        dc,
+                        rect(r.left, r.top - 23, span - 145, 22),
+                        &label,
+                        ink,
+                        15,
+                        true,
+                    );
+                    text(
+                        dc,
+                        rect(r.left + span - 140, r.top - 23, 145, 22),
+                        &format!(
+                            "{:.1}%   ·   {}",
+                            100. * n.bytes as f64 / sum,
+                            size(n.bytes)
+                        ),
+                        muted,
+                        14,
+                        false,
+                    );
+                    fill(
+                        dc,
+                        rect(r.left, r.top, span, height),
+                        ui::mix(card, tint, 0.10),
+                        0,
+                    );
+                    gradient(
+                        dc,
+                        r,
+                        ui::mix(tint, card, 0.34),
+                        if active {
+                            ui::mix(tint, 0xffffff, 0.25)
+                        } else {
+                            tint
+                        },
+                        false,
+                    );
+                    self.bars.push((row, action));
+                }
+                if ranks.is_empty() {
+                    text(dc, area, "No indexed bytes on this page", muted, 15, false);
+                }
+            }
+            return;
+        }
         for (a, b, t) in labels {
             centered(dc, a, b, 82, &t, 0x112032, 14);
         }
@@ -307,6 +458,7 @@ impl Ring {
 #[test]
 fn angle_hits_match_clockwise_arcs() {
     let r = Ring {
+        bars: Vec::new(),
         radius: 100.,
         up: true,
         outer: Vec::new(),
@@ -322,6 +474,7 @@ fn angle_hits_match_clockwise_arcs() {
 #[test]
 fn outer_ring_has_distinct_targets() {
     let r = Ring {
+        bars: Vec::new(),
         radius: 100.,
         up: true,
         arcs: vec![(360., Jump::Child(1))],
@@ -331,4 +484,17 @@ fn outer_ring_has_distinct_targets() {
     assert_eq!(r.target(POINT { x: 92, y: 0 }), Some(Jump::Nested(3)));
     assert_eq!(r.target(POINT { x: 68, y: 0 }), Some(Jump::Child(1)));
     assert_eq!(r.target(POINT { x: -92, y: 0 }), Some(Jump::Child(1)));
+}
+
+#[test]
+fn bars_only_hit_visible_rows() {
+    let r = Ring {
+        arcs: Vec::new(),
+        outer: Vec::new(),
+        unroll: 1.,
+        bars: vec![(rect(10, 20, 200, 40), Jump::Nested(2))],
+        ..Default::default()
+    };
+    assert_eq!(r.target(POINT { x: 20, y: 40 }), Some(Jump::Nested(2)));
+    assert_eq!(r.target(POINT { x: 20, y: 62 }), None);
 }

@@ -2,7 +2,7 @@
 
 A native Windows file finder written in Rust. Search a disk-backed index, monitor NTFS changes and inspect results without keeping millions of names in the application heap.
 
-[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.5/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.5)
+[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.6/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.6)
 
 ![Graphite desktop with a sample directory](preview.png)
 
@@ -56,7 +56,7 @@ Regular filters are separated by spaces. Other options include max:500kb and sor
 
 ## Storage and processes
 
-**Storage** opens an interactive donut chart of all indexed drives. Hover a slice to see the name, size and share. The inner ring shows the current level. The outer ring gives direct access to large subfolders of up to eight parents, with gray segments for the remaining space. Click a breadcrumb to jump back, use Backspace or the center to move up one level, or switch to Treemap for a rectangular view. Click a drive or a folder in the map or ranked list to drill down. Hover to match a block with its row, use Up to return and click a file to reveal it in Explorer. Switch between logical size and estimated on-disk allocation. Totals are per indexed path. Hard links, hidden files, exclusions and filesystem overhead can cause differences from the drive usage bars.
+**Storage** shows disk usage for all indexed drives. Capacity bars turn blue at 50%, orange at 75% and red at 90%, with green for lower usage. Switch between Rings, Bars and Treemap without leaving your current folder. The bar chart compares the visible items and their largest subfolders against the largest visible item. Percentages are shares of the current total. Parent and child rows overlap in coverage. Hover a slice to see the name, size and share. The inner ring shows the current level. The outer ring gives direct access to large subfolders of up to eight parents, with gray segments for the remaining space. Click a breadcrumb to jump back, use Backspace or the center to move up one level, or switch to Treemap for a rectangular view. Click a drive or a folder in the map or ranked list to drill down. Hover to match a block with its row, use Up to return and click a file to reveal it in Explorer. Switch between logical size and estimated on-disk allocation. Totals are per indexed path. Hard links, hidden files, exclusions and filesystem overhead can cause differences from the drive usage bars.
 
 **System** samples every two seconds while active. Each chart shows up to one minute of history on a 0–100% scale. Click a chart or column to rank processes by CPU, RAM, GPU or VRAM. Press Ctrl+F to filter by name or PID. Scroll with the wheel, scrollbar or Page Up and Page Down. Click a row to highlight it. Protected processes stay listed with dashes for unavailable readings. RAM shows the working set. GPU shows the busiest reported engine. VRAM shows dedicated memory across adapters. Shared allocations can appear in multiple processes, so summing rows can exceed the system total. Gradients reflect load, with warmer colors for higher usage. Visible rows load small icons from local executables when available.
 

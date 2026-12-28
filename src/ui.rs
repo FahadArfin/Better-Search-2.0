@@ -231,7 +231,7 @@ unsafe fn surface(dc: HDC, x: i32, y: i32) {
         fill(dc, rect(l - 1, 0, 1, y), line, 0);
         fill(dc, rect(16, 148, l - 32, 1), line, 0);
         text(dc, rect(22, 157, l - 26, 30), "DRIVES", muted, 14, true);
-        if dashboard::TAB.get() != 50 {
+        if dashboard::TAB.get() == 52 {
             text(
                 dc,
                 rect(18, y - 45, 162, 30),

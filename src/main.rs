@@ -601,6 +601,18 @@ unsafe fn run() -> anyhow::Result<()> {
                 {
                     MessageBoxW(h, wide(&e.to_string()).as_ptr(), w!("Better Search"), MB_OK);
                 }
+                if TAB.get() == 51 && STATE.with_borrow(|b| b.transitioning()) {
+                    let mut enabled = 0i32;
+                    SystemParametersInfoW(
+                        SPI_GETCLIENTAREAANIMATION,
+                        0,
+                        (&mut enabled as *mut i32).cast(),
+                        0,
+                    );
+                    if enabled == 0 || SetTimer(h, 3, 16, None) == 0 {
+                        STATE.with_borrow_mut(|b| b.stop_transition());
+                    }
+                }
                 if TAB.get() == 52 {
                     refresh_processes(h);
                 } else {
@@ -685,7 +697,14 @@ unsafe fn run() -> anyhow::Result<()> {
                         dashboard::capacity(y) as i32 * 32,
                         TAB.get() == 52,
                     );
-                    layout.place(updater, 10, y - 73, 166, 32, expanded);
+                    layout.place(
+                        updater,
+                        10,
+                        y - if TAB.get() == 51 { 46 } else { 73 },
+                        166,
+                        32,
+                        expanded,
+                    );
                     layout.place(float, if expanded { 140 } else { 12 }, 16, 37, 41, true);
                     let pw = ui::preview_width(x);
                     let width = x - l - 32 - pw;
@@ -1162,12 +1181,10 @@ unsafe fn run() -> anyhow::Result<()> {
         }
         if msg.message == WM_TIMER && msg.wParam == 3 {
             let running = STATE.with_borrow_mut(|b| {
-                if b.motion.is_some_and(|t| t.elapsed().as_millis() < 190) {
-                    true
-                } else {
+                if b.motion.is_some_and(|t| t.elapsed().as_millis() >= 190) {
                     b.motion = None;
-                    false
                 }
+                b.tick_transition() || b.motion.is_some()
             });
             if !running {
                 KillTimer(h, 3);
