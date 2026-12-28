@@ -178,28 +178,8 @@ pub fn scope(db: &Path) -> Result<String> {
     Ok(reader(db)?.query_row("SELECT scope FROM stats", [], |r| r.get(0))?)
 }
 pub const PAGE: usize = 200;
-pub fn search(db: &Path, q: &str, offset: usize) -> Result<Vec<String>> {
-    let c = reader(db)?;
-    let (sql, key) = if q.chars().count() >= 3 {
-        (
-            "SELECT d.path||i.name FROM names JOIN items i ON names.rowid=i.id JOIN dirs d ON i.parent=d.id WHERE names MATCH ?1 LIMIT ?2 OFFSET ?3",
-            format!("\"{}\"", q.replace('"', "\"\"")),
-        )
-    } else {
-        (
-            "SELECT d.path||i.name FROM items i JOIN dirs d ON i.parent=d.id WHERE instr(lower(i.name),lower(?1))>0 LIMIT ?2 OFFSET ?3",
-            q.to_string(),
-        )
-    };
-    let mut stmt = c.prepare(sql)?;
-    Ok(stmt
-        .query_map(
-            rusqlite::params![key, (PAGE + 1) as i64, offset as i64],
-            |r| r.get(0),
-        )?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
+mod query;
+pub use query::{Hit, query, search};
 #[cfg(test)]
 mod tests {
     use super::*;

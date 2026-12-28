@@ -1,0 +1,193 @@
+use super::*;
+use rusqlite::{params_from_iter, types::Value};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+#[derive(Debug)]
+pub struct Hit {
+    pub path: String,
+    pub folder: bool,
+    pub bytes: i64,
+    pub modified: i64,
+}
+pub fn search(db: &Path, q: &str, offset: usize) -> Result<Vec<String>> {
+    Ok(query(db, q, offset, None)?
+        .into_iter()
+        .map(|h| h.path)
+        .collect())
+}
+fn phrase(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+fn number(s: &str) -> Result<i64> {
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let factor = match &s[end..] {
+        "" | "b" => 1,
+        "k" | "kb" => 1024,
+        "m" | "mb" => 1048576,
+        "g" | "gb" => 1073741824,
+        _ => anyhow::bail!("Use KB, MB or GB"),
+    };
+    s[..end]
+        .parse::<i64>()?
+        .checked_mul(factor)
+        .ok_or_else(|| anyhow::anyhow!("Size overflow"))
+}
+pub fn query(
+    db: &Path,
+    q: &str,
+    offset: usize,
+    cancel: Option<(Arc<AtomicUsize>, usize)>,
+) -> Result<Vec<Hit>> {
+    let mut c = reader(db)?;
+    if let Some((latest, id)) = cancel {
+        c.progress_handler(2000, Some(move || latest.load(Ordering::Relaxed) != id))?;
+    }
+    let mut terms = Vec::new();
+    let mut predicates = Vec::<String>::new();
+    let mut args = Vec::<Value>::new();
+    let mut fts = Vec::new();
+    let mut order = "";
+    let mut drive = false;
+    for token in q.split_whitespace() {
+        let lower = token.to_lowercase();
+        let Some((key, v)) = lower.split_once(':') else {
+            terms.push(token);
+            continue;
+        };
+        match key {
+            "type" if v == "file" => predicates.push("i.kind=0".into()),
+            "type" if v == "folder" => predicates.push("i.kind!=0".into()),
+            "type" | "ext" => {
+                let list = match (key, v) {
+                    ("ext", _) => v,
+                    (_, "image") => "png,jpg,jpeg,webp,gif,bmp,heic,svg,avif,tiff",
+                    (_, "document") => "pdf,doc,docx,xls,xlsx,txt,md,ppt,pptx,csv,rtf,odt",
+                    (_, "video") => "mp4,mkv,avi,webm,mov,wmv,m4v",
+                    (_, "audio") => "mp3,wav,flac,aac,m4a,ogg,opus",
+                    (_, "archive") => "zip,rar,7z,tar,gz,bz2,xz",
+                    (_, "code") => "rs,py,js,ts,tsx,jsx,c,cpp,h,cs,go,java,html,css",
+                    _ => anyhow::bail!("Unknown type"),
+                };
+                let exts: Vec<_> = list
+                    .split(',')
+                    .map(|e| format!(".{}", e.trim_start_matches('.')))
+                    .collect();
+                ensure!(exts.len() <= 24, "Use up to 24 extensions");
+                if exts.iter().all(|e| e.chars().count() >= 3) {
+                    fts.push(format!(
+                        "({})",
+                        exts.iter()
+                            .map(|e| phrase(e))
+                            .collect::<Vec<_>>()
+                            .join(" OR ")
+                    ));
+                }
+                let mut tests = Vec::new();
+                for ext in exts {
+                    tests.push("substr(i.name,-length(?))=? COLLATE NOCASE");
+                    args.push(ext.clone().into());
+                    args.push(ext.into());
+                }
+                predicates.push(format!("i.kind=0 AND ({})", tests.join(" OR ")));
+            }
+            "path" => {
+                predicates.push("instr(lower(d.path),?)>0".into());
+                args.push(v.to_owned().into());
+            }
+            "drive" => {
+                drive = true;
+                predicates.push("d.drive=?".into());
+                args.push(format!("{}:\\", v.trim_end_matches([':', '\\']).to_uppercase()).into());
+            }
+            "min" | "max" => {
+                predicates.push(
+                    if key == "min" {
+                        "i.kind=0 AND i.size>=?"
+                    } else {
+                        "i.kind=0 AND i.size<=?"
+                    }
+                    .into(),
+                );
+                args.push(number(v)?.into());
+            }
+            "days" => {
+                predicates.push("i.modified >= unixepoch()-86400*?".into());
+                args.push(v.parse::<u32>()?.into());
+            }
+            "sort" => {
+                order = match v {
+                    "size" => " ORDER BY i.size DESC,i.id",
+                    "new" => " ORDER BY i.modified DESC,i.id",
+                    "name" => " ORDER BY i.name COLLATE NOCASE,i.id",
+                    _ => anyhow::bail!("Sort by name, new or size"),
+                }
+            }
+            _ => terms.push(token),
+        }
+    }
+    let text = terms.join(" ");
+    if text.chars().count() >= 3 {
+        fts.push(phrase(&text));
+    } else if !text.is_empty() {
+        predicates.push("instr(lower(i.name),lower(?))>0".into());
+        args.push(text.into());
+    }
+    let tables = if !fts.is_empty() {
+        predicates.push("names MATCH ?".into());
+        args.push(fts.join(" AND ").into());
+        "names CROSS JOIN items i ON names.rowid=i.id CROSS JOIN dirs d ON i.parent=d.id"
+    } else if drive {
+        "dirs d CROSS JOIN items i ON i.parent=d.id"
+    } else {
+        "items i CROSS JOIN dirs d ON i.parent=d.id"
+    };
+    if predicates.is_empty() {
+        predicates.push("1".into());
+    }
+    let sql = format!(
+        "SELECT d.path||i.name,i.kind,i.size,i.modified FROM {tables} WHERE {}{order} LIMIT ? OFFSET ?",
+        predicates.join(" AND ")
+    );
+    args.push(((PAGE + 1) as i64).into());
+    args.push((offset as i64).into());
+    let mut stmt = c.prepare(&sql)?;
+    Ok(stmt
+        .query_map(params_from_iter(args), |r| {
+            Ok(Hit {
+                path: r.get(0)?,
+                folder: r.get(1)?,
+                bytes: r.get(2)?,
+                modified: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn filters() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("folder");
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join("sub"))?;
+        fs::write(root.join("sub/Photo.JPG"), vec![0; 1024])?;
+        fs::write(root.join("sample.jpg.txt"), "abc")?;
+        let db = d.path().join("db");
+        build(&db, &[root], |_| true)?;
+        for q in [
+            "type:image",
+            "ext:jpg min:1kb path:sub photo days:1",
+            "type:folder",
+            "type:file max:500",
+            "ext:rs,txt sort:name",
+        ] {
+            assert_eq!(search(&db, q, 0)?.len(), 1, "{q}");
+        }
+        assert!(query(&db, "min:1z", 0, None).is_err());
+        Ok(())
+    }
+}
