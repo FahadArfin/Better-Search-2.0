@@ -27,20 +27,20 @@ pub fn left() -> i32 {
 pub fn colors() -> [u32; 8] {
     match THEME.get() {
         1 => [
-            0xfafafa, 0xe8ecf0, 0x18212c, 0x526273, 0x1451b5, 0xcfe0fc, 0xd5dce3, 0xffffff,
+            0x141f32, 0x1e3048, 0xf4f7ff, 0xb7c9e1, 0x94caff, 0x2c4766, 0x394c64, 0x152238,
         ],
         2 => [
-            0x07150f, 0x0e2118, 0xbddfcf, 0x81ac98, 0x78ecad, 0x173c2a, 0x233d32, 0x07150f,
+            0xeaf4f2, 0xfafffe, 0x102e31, 0x435f61, 0x09685e, 0xcdeae4, 0xc3dcd9, 0xffffff,
         ],
         _ => [
-            0x121416, 0x1b1e22, 0xe0e3e7, 0x9ca6b1, 0xf3b84d, 0x393021, 0x2c3035, 0x090a0c,
+            0xedf3fc, 0xffffff, 0x142644, 0x465e7a, 0x275cc2, 0xd8e7ff, 0xcbdaf0, 0xffffff,
         ],
     }
 }
 pub fn rgb(c: u32) -> u32 {
     c.swap_bytes() >> 8
 }
-fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+pub fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
     RECT {
         left: x,
         top: y,
@@ -48,7 +48,7 @@ fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
         bottom: y + h,
     }
 }
-unsafe fn fill(dc: HDC, r: RECT, color: u32, radius: i32) {
+pub unsafe fn fill(dc: HDC, r: RECT, color: u32, radius: i32) {
     let b = CreateSolidBrush(rgb(color));
     if radius == 0 {
         FillRect(dc, &r, b);
@@ -61,14 +61,10 @@ unsafe fn fill(dc: HDC, r: RECT, color: u32, radius: i32) {
     }
     DeleteObject(b);
 }
-unsafe fn text(dc: HDC, mut r: RECT, t: &str, color: u32, sz: i32, bold: bool) {
-    let face = if sz < 0 {
-        w!("Consolas")
-    } else {
-        w!("Segoe UI")
-    };
+pub unsafe fn text(dc: HDC, mut r: RECT, t: &str, color: u32, sz: i32, bold: bool) {
+    let face = w!("Segoe UI");
     let f = CreateFontW(
-        -sz.abs(),
+        -sz.abs().max(14),
         0,
         0,
         0,
@@ -97,68 +93,114 @@ unsafe fn text(dc: HDC, mut r: RECT, t: &str, color: u32, sz: i32, bold: bool) {
     DeleteObject(f);
 }
 
+pub fn head() -> i32 {
+    if COMPACT.get() { 0 } else { 58 }
+}
+unsafe fn surface(dc: HDC, x: i32, y: i32) {
+    let [base, panel, ink, muted, accent, selected, line, _] = colors();
+    fill(dc, rect(0, 0, x, y), base, 0);
+    if !COMPACT.get() {
+        let (a, b) = match THEME.get() {
+            1 => (0x223d58, 0x29294a),
+            2 => (0xc4ece3, 0xe4f2f3),
+            _ => (0xd2ebfc, 0xe7e3fc),
+        };
+        for i in 0..x {
+            let mut c = 0u32;
+            for shift in [0, 8, 16] {
+                c |= (((((a >> shift) & 255) * (x - i) + ((b >> shift) & 255) * i) / x) as u32)
+                    << shift;
+            }
+            SetDCBrushColor(dc, rgb(c));
+            FillRect(dc, &rect(i, 0, 1, 58), GetStockObject(DC_BRUSH));
+        }
+        fill(dc, rect(20, 13, 32, 32), accent, 13);
+        let pen = CreatePen(PS_SOLID, 2, rgb(colors()[7]));
+        let old = SelectObject(dc, pen);
+        let br = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Ellipse(dc, 27, 20, 42, 35);
+        MoveToEx(dc, 39, 32, nil());
+        LineTo(dc, 46, 39);
+        SelectObject(dc, old);
+        SelectObject(dc, br);
+        DeleteObject(pen);
+        text(dc, rect(62, 0, 166, 57), "Better Search", ink, 21, true);
+        text(
+            dc,
+            rect(x - 180, 0, 166, 57),
+            if HOT.get() {
+                "Ctrl + Alt + Space"
+            } else {
+                "Hotkey unavailable"
+            },
+            muted,
+            15,
+            false,
+        );
+    }
+    if dashboard::TAB.get() != 50 {
+        dashboard::paint(dc, x, y);
+        return;
+    }
+    let l = left();
+    let t = head();
+    if l > 0 {
+        fill(dc, rect(0, t, l, y - t), panel, 0);
+        text(dc, rect(21, t + 10, 140, 30), "File type", muted, 15, true);
+        text(dc, rect(21, t + 331, 143, 28), "Workspace", muted, 15, true);
+        fill(dc, rect(l - 1, t, 1, y - t), line, 0);
+    }
+    fill(dc, rect(l + 16, t + 13, x - l - 309, 44), line, 19);
+    fill(dc, rect(l + 17, t + 14, x - l - 311, 42), panel, 18);
+    let pen = CreatePen(PS_SOLID, 2, rgb(accent));
+    let old = SelectObject(dc, pen);
+    let br = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Ellipse(dc, l + 31, t + 26, l + 46, t + 41);
+    MoveToEx(dc, l + 43, t + 38, nil());
+    LineTo(dc, l + 50, t + 45);
+    SelectObject(dc, old);
+    SelectObject(dc, br);
+    DeleteObject(pen);
+    fill(dc, rect(l + 12, t + 101, x - l - 24, 32), selected, 12);
+    let col = (x - l - 263) * 42 / 100;
+    for (a, v) in [
+        (l + 26, "Name"),
+        (l + col + 20, "Folder"),
+        (x - 248, "Size"),
+        (x - 150, "Modified"),
+    ] {
+        text(dc, rect(a, t + 101, 120, 32), v, ink, 14, true);
+    }
+    fill(dc, rect(l, y - 54, x - l, 1), line, 0);
+}
 pub unsafe fn paint(h: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let dc = BeginPaint(h, &mut ps);
     let mut r = RECT::default();
     GetClientRect(h, &mut r);
-    let x = r.right;
-    let y = r.bottom;
-    let [base, panel, fg, muted, accent, _, line, _] = colors();
-    let l = left();
-    fill(dc, r, base, 0);
-    if l > 0 {
-        fill(dc, rect(0, 0, l, y), panel, 0);
-        fill(dc, rect(0, 0, 4, 50), accent, 0);
-        text(dc, rect(15, 0, 155, 50), "BETTER SEARCH", fg, -18, true);
-        text(
-            dc,
-            rect(16, 53, 149, 26),
-            "01  /  FILE TYPE",
-            muted,
-            -13,
-            true,
-        );
-        text(
-            dc,
-            rect(16, 375, 149, 26),
-            "02  /  WORKSPACE",
-            muted,
-            -13,
-            true,
-        );
-        text(
-            dc,
-            rect(16, y - 84, 150, 25),
-            if HOT.get() {
-                "CTRL+ALT+SPACE"
-            } else {
-                "HOTKEY BUSY"
-            },
-            muted,
-            -13,
-            false,
-        );
-        fill(dc, rect(l - 1, 0, 1, y), line, 0);
+    if r.right > 0 && r.bottom > 0 {
+        let mem = CreateCompatibleDC(dc);
+        let bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
+        if !mem.is_null() && !bmp.is_null() {
+            let old = SelectObject(mem, bmp);
+            surface(mem, r.right, r.bottom);
+            BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+        } else {
+            surface(dc, r.right, r.bottom);
+        }
+        DeleteObject(bmp);
+        DeleteDC(mem);
     }
-    fill(dc, rect(l + 12, 10, x - l - 269, 36), panel, 0);
-    fill(dc, rect(l + 12, 44, x - l - 269, 2), accent, 0);
-    text(dc, rect(l + 22, 10, 26, 34), ">", accent, -20, true);
-    fill(dc, rect(l, 83, x - l, 27), panel, 0);
-    let col = (x - l - 255) * 42 / 100;
-    for (a, t) in [
-        (l + 20, "NAME"),
-        (l + col + 12, "DIRECTORY"),
-        (x - 243, "SIZE"),
-        (x - 144, "MODIFIED"),
-    ] {
-        text(dc, rect(a, 83, 118, 27), t, muted, -13, true);
-    }
-    fill(dc, rect(l, y - 46, x - l, 1), line, 0);
     EndPaint(h, &ps);
 }
-fn size(n: i64) -> String {
-    for (unit, b) in [("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1024)] {
+pub fn size(n: i64) -> String {
+    for (unit, b) in [
+        ("TiB", 1 << 40),
+        ("GiB", 1 << 30),
+        ("MiB", 1 << 20),
+        ("KiB", 1024),
+    ] {
         if n >= b {
             return format!("{:.1} {unit}", n as f64 / b as f64);
         }
@@ -189,7 +231,7 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
     let pressed = d.itemState & ODS_SELECTED != 0;
     let [base, panel, fg, muted, accent, selected, line, inverse] = colors();
     if id == 8 {
-        fill(dc, r, if pressed { selected } else { base }, 0);
+        fill(dc, r, if pressed { selected } else { panel }, 0);
         HITS.with_borrow(|hits| {
             if let Some(hit) = hits.get(d.itemID as usize) {
                 let (dir, name) = hit.path.rsplit_once('\\').unwrap_or(("", &hit.path));
@@ -198,7 +240,7 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
                     fill(dc, rect(0, y, 3, ht), accent, 0);
                 }
                 let title = if hit.folder {
-                    format!("{name}\\")
+                    name.to_string()
                 } else {
                     name.to_owned()
                 };
@@ -219,7 +261,7 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
                     false,
                 );
                 let sz = if hit.folder {
-                    "<DIR>".into()
+                    "Folder".into()
                 } else if hit.bytes < 0 {
                     "-".into()
                 } else {
@@ -237,10 +279,13 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
         });
         return;
     }
+
     let nav = (20..29).contains(&id);
-    let active = nav && ACTIVE.get() == id;
+    let tab = (50..=52).contains(&id);
+    let active = (nav && ACTIVE.get() == id) || (tab && dashboard::TAB.get() == id);
     let focus = d.itemState & (ODS_HOTLIGHT | ODS_FOCUS) != 0;
-    let bg = if pressed || id == 6 {
+    let side = nav || matches!(id, 2 | 13..=17);
+    let bg = if pressed || id == 6 || active && tab {
         accent
     } else if active || focus {
         selected
@@ -248,40 +293,40 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
         panel
     };
     let ink = if d.itemState & ODS_DISABLED != 0 {
-        line
-    } else if pressed || id == 6 {
+        muted
+    } else if pressed || id == 6 || active && tab {
         inverse
-    } else if active {
+    } else if active || id == 2 {
         accent
     } else {
         fg
     };
-    fill(dc, r, bg, 0);
-    if active {
-        fill(dc, rect(0, 0, 3, ht), accent, 0);
-    }
-    if nav {
-        text(
-            dc,
-            rect(15, 0, 29, ht),
-            &format!("{:02}", id - 20),
-            if active { accent } else { muted },
-            -12,
-            false,
-        );
-        text(dc, rect(46, 0, x - 46, ht), NAV[id - 20].0, ink, 15, active);
+    fill(dc, r, if side { panel } else { base }, 0);
+    if tab {
+        fill(dc, r, bg, 0);
     } else {
-        let title = input(d.hwndItem);
+        fill(dc, r, bg, 14);
+    }
+    let title = input(d.hwndItem);
+    if nav {
+        let pen = CreateSolidBrush(rgb(if active { accent } else { muted }));
+        let mark = rect(12, ht / 2 - 3, 6, 6);
+        FillRect(dc, &mark, pen);
+        DeleteObject(pen);
+        text(dc, rect(29, 0, x - 30, ht), &title, ink, 15, active);
+    } else {
+        let width = if side {
+            11
+        } else {
+            ((x - title.chars().count() as i32 * 7) / 2).max(6)
+        };
         text(
             dc,
-            rect(11, 0, x - 13, ht),
+            rect(width, 0, x - width - 2, ht),
             &title,
             ink,
-            -14,
-            id == 6 || id == 2,
+            15,
+            tab || id == 6 || id == 2,
         );
-    }
-    if focus {
-        fill(dc, rect(0, ht - 1, x, 1), accent, 0);
     }
 }
