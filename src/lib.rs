@@ -41,7 +41,7 @@ pub fn build(
         "PRAGMA cache_size=-4096; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;
         PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
         CREATE VIRTUAL TABLE files USING fts5(name, path UNINDEXED, tokenize='trigram');
-        CREATE TABLE stats(entries INTEGER, skipped INTEGER);",
+        CREATE TABLE stats(entries INTEGER, skipped INTEGER, scope TEXT);",
     )?;
     let mut stats = Stats::default();
     let mut tx = c.transaction()?;
@@ -82,8 +82,16 @@ pub fn build(
     }
     ensure!(progress(stats), "Cancelled");
     tx.execute(
-        "INSERT INTO stats VALUES(?1,?2)",
-        [stats.entries, stats.skipped],
+        "INSERT INTO stats VALUES(?1,?2,?3)",
+        rusqlite::params![
+            stats.entries,
+            stats.skipped,
+            roots
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ],
     )?;
     tx.commit()?;
     c.close().map_err(|(_, e)| e)?;
@@ -104,6 +112,9 @@ pub fn stats(db: &Path) -> Result<Stats> {
             skipped: r.get(1)?,
         })
     })?)
+}
+pub fn scope(db: &Path) -> Result<String> {
+    Ok(reader(db)?.query_row("SELECT scope FROM stats", [], |r| r.get(0))?)
 }
 pub const PAGE: usize = 200;
 pub fn search(db: &Path, q: &str, offset: usize) -> Result<Vec<String>> {
@@ -143,6 +154,7 @@ mod tests {
         }
         build_once()?;
         assert_eq!(stats(&db)?.entries, 205);
+        assert_eq!(scope(&db)?, root.display().to_string());
         for q in ["DGE", "100%", "_", "%", "ÉTÉ", ".txt"] {
             assert_eq!(search(&db, q, 200)?.len(), 5);
         }
@@ -150,6 +162,7 @@ mod tests {
         fs::remove_file(root.join("Budget_100%Été-0.txt"))?;
         assert!(build(&db, std::slice::from_ref(&root), |_| false).is_err());
         assert_eq!(stats(&db)?.entries, 205);
+        assert_eq!(scope(&db)?, root.display().to_string());
         build_once()?;
         assert_eq!(stats(&db)?.entries, 204);
         Ok(())

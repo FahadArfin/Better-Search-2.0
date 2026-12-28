@@ -42,7 +42,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             0
         }
         WM_COMMAND => {
-            if (w & 65535) != 1 || w >> 16 == EN_CHANGE as usize {
+            if l != 0 && ((w & 65535) != 1 || w >> 16 == EN_CHANGE as usize) {
                 PostMessageW(h, ACTION, w & 65535, 0);
             }
             0
@@ -148,7 +148,7 @@ unsafe fn run() -> anyhow::Result<()> {
     let scan = child(2, w!("BUTTON"), "Index fixed drives", WS_TABSTOP);
     let prev = child(3, w!("BUTTON"), "Previous", WS_TABSTOP);
     let next = child(4, w!("BUTTON"), "Next", WS_TABSTOP);
-    let info = child(5, w!("STATIC"), "", 0);
+    let info = child(5, w!("STATIC"), "", 0x4080);
     let reveal = child(6, w!("BUTTON"), "Show in Explorer", WS_TABSTOP);
     let status = child(7, w!("STATIC"), "", 0);
     let list = child(
@@ -175,8 +175,12 @@ unsafe fn run() -> anyhow::Result<()> {
     }
     let summary = |s: Stats| {
         format!(
-            "{} indexed   ·   {} skipped   ·   Double-click a result to show it in Explorer",
-            s.entries, s.skipped
+            "{} indexed   ·   {} skipped   ·   {}",
+            s.entries,
+            s.skipped,
+            scope(&db).unwrap_or_else(|_| {
+                "Partial test index · choose Index fixed drives to expand".into()
+            })
         )
     };
     label(
@@ -267,7 +271,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     }
                     let roots = drives.clone();
                     let question = format!(
-                        "Replace the index with file and folder names on {}?\n\nThe scan may take several minutes. Your current index stays searchable during the scan.",
+                        "Replace the index with file and folder names on {}?\n\nThe scan may take minutes or hours. Your current index stays searchable during the scan.",
                         roots
                             .iter()
                             .map(|p| p.display().to_string())
