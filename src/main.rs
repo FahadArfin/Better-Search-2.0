@@ -7,6 +7,7 @@ use shell::FileAction;
 mod dashboard;
 mod icons;
 mod monitor;
+mod overlay;
 mod results;
 mod video;
 use dashboard::{STATE, TAB};
@@ -96,6 +97,28 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             PostMessageW(h, ACTION, 53, l);
             0
         }
+        WM_LBUTTONDBLCLK if ui::VIDEO.get() => {
+            let mut bounds = RECT::default();
+            GetClientRect(h, &mut bounds);
+            let pw = ui::preview_width(bounds.right);
+            let area = ui::rect(
+                bounds.right - pw + 10,
+                162,
+                pw - 40,
+                ui::video_height(pw - 40, bounds.bottom),
+            );
+            if PtInRect(
+                &area,
+                POINT {
+                    x: l as i16 as i32,
+                    y: (l >> 16) as i16 as i32,
+                },
+            ) != 0
+            {
+                PostMessageW(h, ACTION, 97, 0);
+            }
+            0
+        }
         WM_CONTEXTMENU if GetDlgCtrlID(w as HWND) == 8 => {
             PostMessageW(h, ACTION, 42, l);
             0
@@ -167,7 +190,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         WM_COMMAND => {
             let id = w & 65535;
-            if id == 55 && w >> 16 == EN_CHANGE as usize {
+            if id == 90 && w >> 16 == STN_DBLCLK as usize {
+                PostMessageW(h, ACTION, 97, 0);
+            } else if id == 55 && w >> 16 == EN_CHANGE as usize {
                 let value = input(l as HWND);
                 STATE.with_borrow_mut(|b| b.filter(value));
                 refresh_processes(h);
@@ -291,6 +316,7 @@ unsafe fn run() -> anyhow::Result<()> {
     let instance = GetModuleHandleW(nil());
     InitCommonControls();
     let class = WNDCLASSW {
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(proc),
         hInstance: instance,
         hCursor: LoadCursorW(nil(), IDC_ARROW),
@@ -390,7 +416,12 @@ unsafe fn run() -> anyhow::Result<()> {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
         dwICC: ICC_BAR_CLASSES,
     });
-    let screen = child(90, w!("STATIC"), "", 4 /* SS_BLACKRECT */);
+    let screen = child(
+        90,
+        w!("STATIC"),
+        "",
+        0x104, /* SS_BLACKRECT | SS_NOTIFY */
+    );
     let play = button(91, "Play");
     let clock = child(92, w!("STATIC"), "", 0x280);
     let seek = child(93, TRACKBAR_CLASSW, "", TBS_NOTICKS | WS_TABSTOP);
@@ -403,6 +434,7 @@ unsafe fn run() -> anyhow::Result<()> {
     for ctl in controls {
         ShowWindow(ctl, SW_HIDE);
     }
+    let mut overlay = overlay::Overlay::new(h, screen, &controls[1..])?;
     SendMessageW(seek, TBM_SETRANGEMAX, 1, 1000);
     SendMessageW(volume, TBM_SETRANGEMAX, 1, 100);
     SendMessageW(volume, TBM_SETPOS, 1, 60);
@@ -579,6 +611,34 @@ unsafe fn run() -> anyhow::Result<()> {
     ui::LIST.set(list);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, nil(), 0, 0) > 0 {
+        if overlay.handle(&msg, player.is_some()) {
+            continue;
+        }
+        if msg.message == WM_KEYDOWN && ui::VIDEO.get() {
+            let full = overlay.fullscreen();
+            if msg.wParam == VK_ESCAPE as usize && full {
+                overlay.toggle();
+                continue;
+            }
+            if msg.wParam == VK_SPACE as usize
+                && (full || msg.hwnd == list || controls.contains(&msg.hwnd))
+                && GetKeyState(VK_CONTROL as i32) >= 0
+                && GetKeyState(VK_MENU as i32) >= 0
+            {
+                if msg.lParam & (1 << 30) == 0 {
+                    PostMessageW(h, ACTION, 91, 0);
+                }
+                continue;
+            }
+            if full
+                && !matches!(
+                    msg.wParam as u16,
+                    VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END
+                )
+            {
+                continue;
+            }
+        }
         if ready.is_some() && !syncing && !closing && cancel.is_none() {
             let package = ready.take().unwrap();
             if ui::HOT.get() {
@@ -610,6 +670,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     ui::start_tab_fade(h, TAB.get());
                     TAB.set(id);
                     if id != 50 {
+                        overlay.reset();
                         player = None;
                         ui::VIDEO.set(false);
                         ui::IMAGE.set(None);
@@ -783,16 +844,13 @@ unsafe fn run() -> anyhow::Result<()> {
                     let vx = x - pw + 10;
                     let vw = pw - 40;
                     let vh = ui::video_height(vw, y);
-                    let vy = 162 + vh;
-                    let vol_width = (vw - 222).clamp(42, 100);
-                    let speaker_x = vx + vw - 38 - vol_width - 32;
-                    layout.place(screen, vx, 162, vw, vh, video && player.is_some());
-                    layout.place(seek, vx, vy, vw, 24, video);
-                    layout.place(play, vx, vy + 24, 38, 38, video);
-                    layout.place(clock, vx + 46, vy + 24, speaker_x - vx - 46, 38, video);
-                    layout.place(sound, speaker_x, vy + 24, 32, 38, video);
-                    layout.place(volume, speaker_x + 32, vy + 31, vol_width, 24, video);
-                    layout.place(theater, vx + vw - 32, vy + 24, 32, 38, video);
+                    let full = overlay.fullscreen();
+                    let mut area = ui::rect(vx, 162, vw, vh);
+                    if full {
+                        GetClientRect(GetParent(screen), &mut area);
+                    } else {
+                        layout.place(screen, vx, 162, vw, vh, video && player.is_some());
+                    }
                     let width = x - l - 32 - pw;
                     let field = ui::field_left();
                     for (ctrl, a, b, w, ht) in [
@@ -823,6 +881,18 @@ unsafe fn run() -> anyhow::Result<()> {
                         label(float, title)
                     }
                     layout.apply();
+                    if full {
+                        SetWindowPos(
+                            screen,
+                            HWND_TOP,
+                            0,
+                            0,
+                            area.right,
+                            area.bottom,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
+
                     if let Some(session) = &player {
                         session.send(video::Command::Resize);
                     }
@@ -840,11 +910,20 @@ unsafe fn run() -> anyhow::Result<()> {
                         nil(),
                         RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE,
                     );
+                    overlay.place(area, video);
                 }
-                91 if ui::VIDEO.get() && inspecting && TAB.get() == 50 => {
+                91 | 97 if ui::VIDEO.get() && inspecting && TAB.get() == 50 => {
+                    if msg.wParam == 97 && player.is_some() {
+                        compact.frame(h, true);
+                        overlay.toggle();
+                        continue;
+                    }
                     if let Some(session) = &player {
+                        overlay.reveal();
                         session.send(video::Command::Toggle);
                     } else if let Some(path) = selected(list) {
+                        overlay.reveal();
+                        SetFocus(list);
                         label(play, "Wait");
                         EnableWindow(play, 0);
                         let level = SendMessageW(volume, WM_USER, 0, 0) as u32;
@@ -857,9 +936,15 @@ unsafe fn run() -> anyhow::Result<()> {
                             level,
                         ));
                         ui::IMAGE.set(None);
-                        PostMessageW(h, ACTION, 10, 0);
+                        if msg.wParam == 97 {
+                            compact.frame(h, true);
+                            overlay.toggle();
+                        } else {
+                            PostMessageW(h, ACTION, 10, 0);
+                        }
                     }
                 }
+                96 if overlay.fullscreen() => overlay.toggle(),
                 96 if ui::VIDEO.get() => {
                     let large = !ui::THEATER.get();
                     ui::THEATER.set(large);
@@ -897,6 +982,9 @@ unsafe fn run() -> anyhow::Result<()> {
                     }
                 }
                 19 => {
+                    if overlay.fullscreen() {
+                        overlay.toggle();
+                    }
                     compact.toggle(h, edit);
                 }
                 13 => {
@@ -1033,6 +1121,7 @@ unsafe fn run() -> anyhow::Result<()> {
                         }
                         PostMessageW(h, ACTION, 10, 0);
                     }
+                    overlay.reset();
                     player = None;
                     if ui::VIDEO.replace(false) {
                         PostMessageW(h, ACTION, 10, 0);
@@ -1235,6 +1324,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     ShowWindow(hint, SW_HIDE);
                     label(hint, "");
                     label(status, "");
+                    overlay.reset();
                     player = None;
                     if ui::VIDEO.replace(false) {
                         PostMessageW(h, ACTION, 10, 0);
@@ -1551,6 +1641,7 @@ unsafe fn run() -> anyhow::Result<()> {
                                 }
                             }
                             Err(err) => {
+                                overlay.reset();
                                 player = None;
                                 ui::VIDEO.set(false);
                                 label(pane, &err);
@@ -1901,7 +1992,7 @@ unsafe fn run() -> anyhow::Result<()> {
                 }
             }
         }
-        if IsDialogMessageW(h, &msg) == 0 {
+        if overlay.fullscreen() || IsDialogMessageW(h, &msg) == 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

@@ -225,7 +225,7 @@ pub fn preview_width(x: i32) -> i32 {
     }
 }
 pub fn video_height(width: i32, height: i32) -> i32 {
-    (height - 251).clamp(45, (width * 9 / 16).max(45))
+    (height - 188).clamp(74, (width * 9 / 16).max(74))
 }
 
 fn columns(x: i32) -> (i32, i32, i32) {
