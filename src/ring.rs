@@ -79,6 +79,35 @@ unsafe fn centered(dc: HDC, x: i32, y: i32, width: i32, t: &str, ink: u32, sz: i
     SelectObject(dc, old);
     DeleteObject(font);
 }
+fn smooth(v: f32) -> f32 {
+    let v = v.clamp(0., 1.);
+    v * v * (3. - 2. * v)
+}
+// Both tracks share one center and one angular scale. Adjacent slices
+// therefore stay in order even when reversing a transition mid-frame.
+struct Bend {
+    sweep: f32,
+    radius: f32,
+    cy: f32,
+    thickness: f32,
+}
+impl Bend {
+    fn new(t: f32, radius: f32, top: f32, y: f32) -> Self {
+        let u = smooth(t / 0.59);
+        let sweep = (1. - u).max(0.018);
+        let half = std::f32::consts::PI * sweep;
+        let r = radius / half.min(std::f32::consts::FRAC_PI_2).sin();
+        let thickness = radius + (36. - radius) * u;
+        let height = r * (1. - half.cos()) + thickness * 0.52 * half.cos().max(0.);
+        let bottom = y + height / 2. + (top + height / 2. - y) * smooth((u - 0.32) / 0.68);
+        Self {
+            sweep,
+            radius: r,
+            cy: bottom - r,
+            thickness,
+        }
+    }
+}
 impl Ring {
     pub(super) fn clear(&mut self) {
         self.bars.clear();
@@ -205,13 +234,11 @@ impl Ring {
                 height,
             )
         };
-        let draw_arc = |start: f32,
-                        sweep: f32,
-                        mid: f32,
-                        width: f32,
-                        tint: u32,
-                        lift: f32,
-                        action: Option<Jump>| {
+        let bend = Bend::new(t, radius, (area.top + 5) as f32, y as f32);
+        let draw_arc = |start: f32, sweep: f32, mid: f32, width: f32, tint: u32, lift: f32| {
+            if t >= 0.70 {
+                return;
+            }
             if sweep <= 0.01 {
                 return;
             }
@@ -221,36 +248,14 @@ impl Ring {
                 (135. / radius).min(sweep * 0.21)
             };
             let mut pen = nil();
-            let mut r = mid * radius + lift * 0.5;
-            let mut weight = radius * width + lift;
-            let mut angle = start - 90. + gap / 2.;
-            let mut arc = sweep - gap;
-            let mut cx = x as f32;
-            let mut cy = y as f32;
-            if t > 0. {
-                if t >= 0.997 {
-                    return;
-                }
-                if let Some(i) = ranks.iter().position(|(j, _, _)| Some(*j) == action) {
-                    // Straighten the arc about its midpoint, preserving its length
-                    // until it reaches the proportional destination bar.
-                    let dest = bar(i);
-                    let theta = ((start + sweep * 0.5 + 180.).rem_euclid(360.) - 180.).to_radians();
-                    let length = r * arc.to_radians();
-                    let px = cx + r * theta.sin();
-                    let py = cy - r * theta.cos();
-                    let phi = theta * (1. - t);
-                    arc *= 1. - t;
-                    let extent = (dest.right - dest.left) as f32;
-                    r = (length + (extent - length) * t) / arc.to_radians().max(0.00001);
-                    cx = px + ((dest.left + dest.right) as f32 * 0.5 - px) * t - r * phi.sin();
-                    cy = py + ((dest.top + dest.bottom) as f32 * 0.5 - py) * t + r * phi.cos();
-                    angle = phi.to_degrees() - 90. - arc * 0.5;
-                    weight += (height as f32 - weight) * t;
-                } else {
-                    weight *= 1. - t;
-                }
-            }
+            let lift = if t == 0. { lift } else { 0. };
+            let r = bend.radius - (1. - mid) * bend.thickness + lift * 0.5;
+            let weight = bend.thickness * width + lift;
+            let angle = 90. + (start - 180. + gap / 2.) * bend.sweep;
+            let arc = (sweep - gap) * bend.sweep;
+            let cx = x as f32;
+            let cy = bend.cy;
+            let tint = ui::mix(tint, colors()[1], smooth((t - 0.55) / 0.15));
             if GdipCreatePen1(0xff000000 | tint, weight, UnitPixel, &mut pen) == 0 {
                 GdipDrawArc(
                     g,
@@ -295,7 +300,6 @@ impl Ring {
                 if layered { 0.28 } else { 0.42 },
                 tint,
                 if active { 4. } else { 0. },
-                Some(action),
             );
             if layered {
                 let mut cursor = start;
@@ -325,7 +329,6 @@ impl Ring {
                         } else {
                             0.
                         },
-                        Some(cmd),
                     );
                     self.outer.push((next, cmd));
                     cursor = next;
@@ -338,7 +341,6 @@ impl Ring {
                         0.2,
                         0x586677,
                         if active { 3. } else { 0. },
-                        None,
                     );
                     self.outer.push((end, action));
                 }
@@ -359,11 +361,24 @@ impl Ring {
         }
         GdipDeleteGraphics(g);
         SetViewportOrgEx(dc, origin.x, origin.y, nil());
-        if t > 0. {
-            if t >= 0.997 {
+        if t >= 0.12 {
+            if t >= 0.59 {
                 let card = colors()[1];
                 for (i, &(action, n, tint)) in ranks.iter().enumerate() {
-                    let r = bar(i);
+                    let delay = 0.11 * i as f32 / ranks.len().max(1) as f32;
+                    let reveal = smooth((t - 0.59 - delay) / 0.30);
+                    if reveal == 0. {
+                        continue;
+                    }
+                    let mut r = bar(i);
+                    // Slide the labels up as the last ribbon dissolves.
+                    let slide = (25. * (1. - smooth((t - 0.59) / 0.17))) as i32;
+                    r.top += slide;
+                    r.bottom += slide;
+                    r.right = r.left + ((r.right - r.left) as f32 * reveal).round().max(1.) as i32;
+                    let ink = ui::mix(card, ink, reveal);
+                    let muted = ui::mix(card, muted, reveal);
+                    let tint = ui::mix(card, tint, reveal);
                     let row = rect(r.left - 6, r.top - 23, span + 12, gap);
                     let active = hover == Some(action);
                     if active {
@@ -419,8 +434,15 @@ impl Ring {
             }
             return;
         }
-        for (a, b, t) in labels {
-            centered(dc, a, b, 82, &t, 0x112032, 14);
+        let fade = smooth(t / 0.12);
+        let card = colors()[1];
+        let ink = ui::mix(ink, card, fade);
+        let muted = ui::mix(muted, card, fade);
+        let accent = ui::mix(accent, card, fade);
+        if t == 0. {
+            for (a, b, t) in labels {
+                centered(dc, a, b, 82, &t, 0x112032, 14);
+            }
         }
         let width = (radius * if layered { 0.86 } else { 1.02 }) as i32;
         let (name, value) = focus.map_or(
@@ -497,4 +519,16 @@ fn bars_only_hit_visible_rows() {
     };
     assert_eq!(r.target(POINT { x: 20, y: 40 }), Some(Jump::Nested(2)));
     assert_eq!(r.target(POINT { x: 20, y: 62 }), None);
+}
+
+#[test]
+fn unrolling_tracks_never_intersect() {
+    for i in 0..=100 {
+        let b = Bend::new(i as f32 / 100., 240., 5., 260.);
+        let inner_edge = b.radius - 0.23 * b.thickness;
+        let outer_edge = b.radius - 0.20 * b.thickness;
+        assert!(inner_edge < outer_edge && inner_edge > 0.);
+        assert!((0.0..=1.0).contains(&b.sweep));
+        assert!(b.cy + b.radius <= 501.);
+    }
 }

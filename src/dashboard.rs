@@ -21,6 +21,7 @@ enum Jump {
     Refresh,
     Mode,
     Chart(View),
+    Layout(Panes),
 }
 #[derive(Default, Copy, Clone, PartialEq, Debug)]
 enum View {
@@ -29,7 +30,14 @@ enum View {
     Bars,
     Map,
 }
-const UNROLL: f32 = 0.46;
+#[derive(Default, Copy, Clone, PartialEq, Debug)]
+enum Panes {
+    Chart,
+    #[default]
+    Split,
+    List,
+}
+const UNROLL: f32 = 0.78;
 #[derive(Default)]
 pub struct Board {
     pub icons: icons::Icons,
@@ -51,6 +59,7 @@ pub struct Board {
     cap: usize,
     logical: bool,
     view: View,
+    panes: Panes,
     transition: Option<(Instant, f32)>,
     ring: ring::Ring,
     targets: Vec<(RECT, Jump)>,
@@ -89,7 +98,7 @@ impl Board {
             return to;
         };
         let t = (start.elapsed().as_secs_f32() / UNROLL).min(1.);
-        from + (to - from) * t * t * (3. - 2. * t)
+        from + (to - from) * t
     }
     pub fn transitioning(&self) -> bool {
         self.transition.is_some()
@@ -365,7 +374,17 @@ impl Board {
                     top.1.saturating_sub(24)
                 };
             }
+            Jump::Layout(panes) => {
+                self.panes = panes;
+                self.stop_transition();
+                self.ring.clear();
+                self.targets.clear();
+                return None;
+            }
             Jump::Chart(next) => {
+                if self.panes == Panes::List {
+                    self.panes = Panes::Split;
+                }
                 if next != self.view {
                     self.transition = if next != View::Map && self.view != View::Map {
                         Some((Instant::now(), self.fraction()))
@@ -592,7 +611,7 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
     }
     if b.depth > 0 {
         let mut left = 28;
-        let limit = x - 361;
+        let limit = x - 385;
         let depth = b.depth;
         let names: Vec<_> = f
             .path
@@ -637,208 +656,258 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
     }
     text(
         dc,
-        rect(x - 350, 218, 330, 34),
+        rect(x - 374, 218, 162, 34),
         &if b.loading {
             "Updating folder…".into()
         } else {
-            format!("{} indexed   ·   {} items", size(f.total), f.count)
+            format!("{}  ·  {} items", size(f.total), f.count)
         },
         muted,
-        16,
+        14,
         true,
     );
-    let split = x - (x * 34 / 100).clamp(292, 410);
-    fill(dc, rect(28, 265, split - 40, y - 284), card, 6);
-    fill(dc, rect(split, 265, x - split - 28, y - 284), card, 6);
-    let mut v = Vec::new();
-    let mut blocks = f.children.clone();
-    let remainder = f.total - blocks.iter().map(|n| n.bytes).sum::<i64>();
-    if remainder > 0 {
-        blocks.push(Node {
-            id: 0,
-            bytes: remainder,
-            name: "Other items".into(),
-            folder: false,
-        });
+    for (i, (pane, title)) in [
+        (Panes::Chart, "Chart"),
+        (Panes::Split, "Split"),
+        (Panes::List, "List"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = rect(x - 206 + i as i32 * 61, 220, 56, 30);
+        let action = Jump::Layout(pane);
+        let active = b.panes == pane;
+        fill(
+            dc,
+            r,
+            if active || b.hover == Some(action) {
+                colors()[5]
+            } else {
+                card
+            },
+            5,
+        );
+        text(
+            dc,
+            rect(r.left + 9, 220, 46, 30),
+            title,
+            if active { accent } else { muted },
+            14,
+            true,
+        );
+        hits.push((r, action));
     }
-    blocks.retain(|n| n.bytes > 0);
-    let area = rect(35, 272, split - 54, y - 298);
+    let split = match b.panes {
+        Panes::Chart => x - 16,
+        Panes::List => 28,
+        Panes::Split => x - (x * 34 / 100).clamp(292, 410),
+    };
     let capacity = ((y - 380) / 36).clamp(1, 24) as usize;
     b.cap = capacity;
     let maxpage = f.children.len().saturating_sub(1) / capacity;
     b.page = b.page.min(maxpage);
     let page = b.page;
     let first = page * capacity;
-    b.ring.first = first;
-    b.ring.cap = capacity;
-
-    b.ring.progress = b.motion.map_or(1., |start| {
-        1. - (1. - (start.elapsed().as_secs_f32() / 0.19).min(1.)).powi(3)
-    });
-    if !blocks.is_empty() && b.view != View::Map {
-        b.ring.draw(dc, area, f, &blocks, b.hover, b.depth > 0);
-    } else {
-        tiles(&blocks, area, 0, &mut v);
-    }
-    for (r, i) in v {
-        let w = r.right - r.left - 3;
-        let h = r.bottom - r.top - 3;
-        if w < 2 || h < 2 {
-            continue;
+    let paging = page > 0 || f.offset > 0 || page < maxpage || f.offset + 24 < f.count;
+    if b.panes != Panes::List {
+        fill(dc, rect(28, 265, split - 40, y - 284), card, 6);
+        let mut v = Vec::new();
+        let mut blocks = f.children.clone();
+        let remainder = f.total - blocks.iter().map(|n| n.bytes).sum::<i64>();
+        if remainder > 0 {
+            blocks.push(Node {
+                id: 0,
+                bytes: remainder,
+                name: "Other items".into(),
+                folder: false,
+            });
         }
-        let n = &blocks[i];
-        let j = f.children.iter().position(|a| a.id == n.id);
-        fill(
-            dc,
-            rect(r.left, r.top, w, h),
-            j.map(|v| PALETTE[v % 10]).unwrap_or(0x576479),
-            4,
+        blocks.retain(|n| n.bytes > 0);
+        let area = rect(
+            35,
+            272,
+            split - 54,
+            y - 298
+                - if paging && b.panes == Panes::Chart {
+                    42
+                } else {
+                    0
+                },
         );
-        if w > 48 && h > 26 {
-            text(
+        b.ring.first = first;
+        b.ring.cap = capacity;
+
+        b.ring.progress = b.motion.map_or(1., |start| {
+            1. - (1. - (start.elapsed().as_secs_f32() / 0.19).min(1.)).powi(3)
+        });
+        if !blocks.is_empty() && b.view != View::Map {
+            b.ring.draw(dc, area, f, &blocks, b.hover, b.depth > 0);
+        } else {
+            tiles(&blocks, area, 0, &mut v);
+        }
+        for (r, i) in v {
+            let w = r.right - r.left - 3;
+            let h = r.bottom - r.top - 3;
+            if w < 2 || h < 2 {
+                continue;
+            }
+            let n = &blocks[i];
+            let j = f.children.iter().position(|a| a.id == n.id);
+            fill(
                 dc,
-                rect(r.left + 9, r.top + 3, w - 15, 24),
-                &n.name,
-                0xffffff,
-                if w > 165 { 17 } else { 14 },
-                true,
+                rect(r.left, r.top, w, h),
+                j.map(|v| PALETTE[v % 10]).unwrap_or(0x576479),
+                4,
             );
-            if h > 54 {
+            if w > 48 && h > 26 {
                 text(
                     dc,
-                    rect(r.left + 9, r.top + 27, w - 15, 22),
-                    &format!(
-                        "{}    {:.1}%",
-                        size(n.bytes),
-                        100. * n.bytes as f64 / f.total.max(1) as f64
-                    ),
+                    rect(r.left + 9, r.top + 3, w - 15, 24),
+                    &n.name,
                     0xffffff,
-                    14,
-                    false,
+                    if w > 165 { 17 } else { 14 },
+                    true,
                 );
+                if h > 54 {
+                    text(
+                        dc,
+                        rect(r.left + 9, r.top + 27, w - 15, 22),
+                        &format!(
+                            "{}    {:.1}%",
+                            size(n.bytes),
+                            100. * n.bytes as f64 / f.total.max(1) as f64
+                        ),
+                        0xffffff,
+                        14,
+                        false,
+                    );
+                }
+            }
+            if let Some(j) = j {
+                hits.push((r, Jump::Child(j)));
+                if b.hover == Some(Jump::Child(j)) {
+                    FrameRect(dc, &rect(r.left, r.top, w, h), GetStockObject(WHITE_BRUSH));
+                }
+            } else if f.offset + 24 < f.count {
+                hits.push((r, Jump::More(true)));
+            } else if f.offset > 0 {
+                hits.push((r, Jump::More(false)));
             }
         }
-        if let Some(j) = j {
-            hits.push((r, Jump::Child(j)));
-            if b.hover == Some(Jump::Child(j)) {
-                FrameRect(dc, &rect(r.left, r.top, w, h), GetStockObject(WHITE_BRUSH));
-            }
-        } else if f.offset + 24 < f.count {
-            hits.push((r, Jump::More(true)));
-        } else if f.offset > 0 {
-            hits.push((r, Jump::More(false)));
-        }
-    }
-    if blocks.is_empty() {
-        text(
-            dc,
-            rect(55, 301, split - 90, 38),
-            "No indexed bytes in this folder",
-            muted,
-            17,
-            false,
-        );
-    }
-    text(
-        dc,
-        rect(split + 16, 272, x - split - 146, 30),
-        "Breakdown",
-        ink,
-        16,
-        true,
-    );
-    text(dc, rect(x - 126, 272, 90, 30), "Size", muted, 14, true);
-    let mut row = |top: i32, action: Jump, n: &Node, label: &str, tint: u32, share: f64| {
-        let r = rect(split + 9, top, x - split - 46, 34);
-        let active = b.hover == Some(action);
-        let bg = if active { colors()[5] } else { card };
-        if active {
-            fill(dc, r, bg, 5);
-        }
-        let len = ((r.right - r.left - 4) as f64 * share.clamp(0., 1.)) as i32;
-        gradient(
-            dc,
-            rect(r.left + 1, top + 1, r.right - r.left - 3, 31),
-            ui::mix(bg, tint, if active { 0.32 } else { 0.14 }),
-            bg,
-            false,
-        );
-        if len > 0 {
-            gradient(
+        if blocks.is_empty() {
+            text(
                 dc,
-                rect(r.left + 2, top + 31, len, 3),
-                ui::mix(tint, bg, 0.45),
-                tint,
+                rect(55, 301, split - 90, 38),
+                "No indexed bytes in this folder",
+                muted,
+                17,
                 false,
             );
         }
-        fill(dc, rect(r.left + 8, top + 12, 8, 8), tint, 6);
-        text(
-            dc,
-            rect(r.left + 25, top, x - 156 - r.left, 31),
-            label,
-            ink,
-            15,
-            false,
-        );
-        text(
-            dc,
-            rect(x - 126, top, 88, 31),
-            &size(n.bytes),
-            if active { ink } else { muted },
-            14,
-            false,
-        );
-        hits.push((r, action));
-    };
-    for (i, n) in f.children.iter().enumerate().skip(first).take(capacity) {
-        let tint = if b.view == View::Map {
-            PALETTE[i % 10]
-        } else {
-            ring::color(i)
-        };
-        row(
-            307 + (i - first) as i32 * 36,
-            Jump::Child(i),
-            n,
-            &n.name,
-            tint,
-            n.bytes as f64 / f.total.max(1) as f64,
-        );
     }
-    let below = 307 + f.children.len().saturating_sub(first).min(capacity) as i32 * 36 + 10;
-    let paging = page > 0 || f.offset > 0 || page < maxpage || f.offset + 24 < f.count;
-    let slots = ((y - if paging { 112 } else { 66 } - below) / 36).clamp(0, 8) as usize;
-    if slots > 0 && !f.layer.is_empty() && b.view != View::Map {
+    if b.panes != Panes::Chart {
+        fill(dc, rect(split, 265, x - split - 28, y - 284), card, 6);
         text(
             dc,
-            rect(split + 16, below, x - split - 55, 30),
-            "Top folders",
+            rect(split + 16, 272, x - split - 146, 30),
+            "Breakdown",
             ink,
-            15,
+            16,
             true,
         );
-        for (i, (parent, n)) in f.layer.iter().take(slots).enumerate() {
-            let name = if b.depth == 0 {
-                format!(
-                    "{}  {}",
-                    f.children[*parent].name.trim_end_matches('\\'),
-                    n.name
-                )
+        text(dc, rect(x - 126, 272, 90, 30), "Size", muted, 14, true);
+        let mut row = |top: i32, action: Jump, n: &Node, label: &str, tint: u32, share: f64| {
+            let r = rect(split + 9, top, x - split - 46, 34);
+            let active = b.hover == Some(action);
+            let bg = if active { colors()[5] } else { card };
+            if active {
+                fill(dc, r, bg, 5);
+            }
+            let len = ((r.right - r.left - 4) as f64 * share.clamp(0., 1.)) as i32;
+            gradient(
+                dc,
+                rect(r.left + 1, top + 1, r.right - r.left - 3, 31),
+                ui::mix(bg, tint, if active { 0.32 } else { 0.14 }),
+                bg,
+                false,
+            );
+            if len > 0 {
+                gradient(
+                    dc,
+                    rect(r.left + 2, top + 31, len, 3),
+                    ui::mix(tint, bg, 0.45),
+                    tint,
+                    false,
+                );
+            }
+            fill(dc, rect(r.left + 8, top + 12, 8, 8), tint, 6);
+            text(
+                dc,
+                rect(r.left + 25, top, x - 156 - r.left, 31),
+                label,
+                ink,
+                15,
+                false,
+            );
+            text(
+                dc,
+                rect(x - 126, top, 88, 31),
+                &size(n.bytes),
+                if active { ink } else { muted },
+                14,
+                false,
+            );
+            hits.push((r, action));
+        };
+        for (i, n) in f.children.iter().enumerate().skip(first).take(capacity) {
+            let tint = if b.view == View::Map {
+                PALETTE[i % 10]
             } else {
-                n.name.clone()
+                ring::color(i)
             };
             row(
-                below + 34 + i as i32 * 36,
-                Jump::Nested(i),
+                307 + (i - first) as i32 * 36,
+                Jump::Child(i),
                 n,
-                &name,
-                ring::branch(f, i),
-                n.bytes as f64 / f.layer[0].1.bytes.max(1) as f64,
+                &n.name,
+                tint,
+                n.bytes as f64 / f.total.max(1) as f64,
             );
+        }
+        let below = 307 + f.children.len().saturating_sub(first).min(capacity) as i32 * 36 + 10;
+        let slots = ((y - if paging { 112 } else { 66 } - below) / 36).clamp(0, 8) as usize;
+        if slots > 0 && !f.layer.is_empty() && b.view != View::Map {
+            text(
+                dc,
+                rect(split + 16, below, x - split - 55, 30),
+                "Top folders",
+                ink,
+                15,
+                true,
+            );
+            for (i, (parent, n)) in f.layer.iter().take(slots).enumerate() {
+                let name = if b.depth == 0 {
+                    format!(
+                        "{}  {}",
+                        f.children[*parent].name.trim_end_matches('\\'),
+                        n.name
+                    )
+                } else {
+                    n.name.clone()
+                };
+                row(
+                    below + 34 + i as i32 * 36,
+                    Jump::Nested(i),
+                    n,
+                    &name,
+                    ring::branch(f, i),
+                    n.bytes as f64 / f.layer[0].1.bytes.max(1) as f64,
+                );
+            }
         }
     }
     if paging {
+        let split = if b.panes == Panes::Chart { 28 } else { split };
         text(
             dc,
             rect(split + 15, y - 62, x - split - 156, 32),
@@ -1253,4 +1322,19 @@ fn gradients_and_counters() {
     assert_eq!(share(Some(5), Some(10)), Some(50.));
     assert_ne!(heat(10.), heat(11.));
     assert_eq!(heat(100.), heat(150.));
+}
+
+#[test]
+fn panels_keep_the_selected_page() {
+    let (tx, _) = mpsc::channel();
+    let mut b = Board {
+        page: 1,
+        ..Default::default()
+    };
+    for pane in [Panes::List, Panes::Chart, Panes::Split] {
+        b.targets.push((rect(0, 0, 10, 10), Jump::Layout(pane)));
+        b.hit(std::path::Path::new("."), &tx, POINT { x: 1, y: 2 });
+        assert_eq!(b.panes, pane);
+        assert_eq!(b.page, 1);
+    }
 }
