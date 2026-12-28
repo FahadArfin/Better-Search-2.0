@@ -33,8 +33,8 @@ pub fn preview(path: &Path) -> Result<String> {
         return Ok(text.replace("\r\n", "\n").replace('\n', "\r\n"));
     }
     let mut out = String::new();
-    for (i, line) in v.chunks(16).enumerate() {
-        out.push_str(&format!("{:06X}   ", i * 16));
+    for (i, line) in v.chunks(4).enumerate() {
+        out.push_str(&format!("{:06X}   ", i * 4));
         for b in line {
             out.push_str(&format!("{b:02X} "));
         }

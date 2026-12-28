@@ -82,7 +82,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             let dc = w as HDC;
             let [base, panel, fg, muted, _, _, _, _] = ui::colors();
             let id = GetDlgCtrlID(l as HWND);
-            let bg = if matches!(id, 1 | 8 | 11 | 18) {
+            let bg = if matches!(id, 1 | 8 | 11 | 18 | 31 | 32) {
                 panel
             } else {
                 base
@@ -112,7 +112,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         }
         WM_GETMINMAXINFO => {
             (*(l as *mut MINMAXINFO)).ptMinTrackSize = if ui::COMPACT.get() {
-                POINT { x: 760, y: 320 }
+                POINT { x: 760, y: 390 }
             } else {
                 POINT { x: 1000, y: 730 }
             };
@@ -149,6 +149,25 @@ unsafe fn fixed_drives() -> Vec<PathBuf> {
         .filter(|d| GetDriveTypeW(wide(d).as_ptr()) == 3)
         .map(Into::into)
         .collect()
+}
+unsafe fn apply_filter(edit: HWND, key: &str, token: &str) {
+    let q = input(edit);
+    let mut terms: Vec<_> = q
+        .split_whitespace()
+        .filter(|t| {
+            !t.split_once(':').is_some_and(|(k, _)| {
+                k.eq_ignore_ascii_case(key)
+                    || (key == "size"
+                        && (k.eq_ignore_ascii_case("min") || k.eq_ignore_ascii_case("max")))
+            })
+        })
+        .collect();
+    if !token.is_empty() {
+        terms.push(token)
+    }
+    label(edit, &terms.join(" "));
+    SetFocus(edit);
+    SendMessageW(edit, EM_SETSEL, usize::MAX, -1);
 }
 unsafe fn run() -> anyhow::Result<()> {
     let _apartment = shell::Apartment::init()?;
@@ -195,15 +214,23 @@ unsafe fn run() -> anyhow::Result<()> {
         nil(),
     );
     anyhow::ensure!(!h.is_null(), "Could not create window");
-    let backdrop = 3i32;
-    windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-        h,
-        38,
-        (&backdrop as *const i32).cast(),
-        4,
-    );
     ui::HOT.set(RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) != 0);
-    let font = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+    let font = CreateFontW(
+        -16,
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        w!("Segoe UI Variable Text"),
+    );
     let child = |id: usize, kind, title: &str, style: u32| {
         let item = CreateWindowExW(
             0,
@@ -241,9 +268,9 @@ unsafe fn run() -> anyhow::Result<()> {
     let scan = button(2, "Index drives");
     let prev = button(3, "Previous");
     let next = button(4, "Next");
-    let reveal = button(6, "Reveal path");
-    let help = button(9, "Syntax");
-    let tools = button(13, "Tools / config");
+    let reveal = button(6, "Show in folder");
+    let help = button(9, "Shortcuts");
+    let tools = button(13, "Settings");
     let saved = button(14, "Saved searches");
     let fav = button(15, "Favorites");
     let preview_btn = button(16, "Preview  F3");
@@ -252,20 +279,52 @@ unsafe fn run() -> anyhow::Result<()> {
         18,
         w!("EDIT"),
         "",
-        WS_VSCROLL | WS_HSCROLL | ES_READONLY as u32 | ES_MULTILINE as u32 | ES_AUTOHSCROLL as u32,
+        WS_VSCROLL | ES_READONLY as u32 | ES_MULTILINE as u32,
     );
     ShowWindow(pane, SW_HIDE);
     let mut inspecting = false;
+    let pane_title = child(31, w!("STATIC"), "", 0x80);
+    let clear = button(32, "×");
+    let filters = [
+        button(33, "Type   ▾"),
+        button(34, "Size   ▾"),
+        button(35, "Modified   ▾"),
+    ];
+    let roots: Vec<_> = (0..=drives.len().min(4))
+        .map(|i| {
+            let name = if i == 0 {
+                "All drives".into()
+            } else if i == 4 && drives.len() > 4 {
+                "More drives…".into()
+            } else {
+                let drive = drives[i - 1].display().to_string();
+                let mut buf = [0u16; 128];
+                GetVolumeInformationW(
+                    wide(&drive).as_ptr(),
+                    buf.as_mut_ptr(),
+                    128,
+                    nil(),
+                    nil(),
+                    nil(),
+                    nil(),
+                    0,
+                );
+                let name =
+                    String::from_utf16_lossy(&buf[..buf.iter().position(|v| *v == 0).unwrap_or(0)]);
+                format!(
+                    "{}  {}",
+                    &drive[..2],
+                    if name.is_empty() { "Local disk" } else { &name }
+                )
+            };
+            button(60 + i, &name)
+        })
+        .collect();
     let mut original = RECT::default();
     let mut preview_seq = 0usize;
     let (preview_tx, preview_rx) = mpsc::channel::<(usize, String)>();
     let mut duplicate = None::<String>;
     let float = button(19, "Compact");
-    let nav: Vec<_> = NAV
-        .iter()
-        .enumerate()
-        .map(|(i, v)| button(20 + i, v.0))
-        .collect();
     let info = child(5, w!("STATIC"), "", 0x4080);
     let status = child(7, w!("STATIC"), "", 0x4080);
     let list = child(
@@ -279,6 +338,27 @@ unsafe fn run() -> anyhow::Result<()> {
             | LBS_NOINTEGRALHEIGHT as u32
             | LBS_NODATA as u32,
     );
+    let style_controls = || {
+        let dark = i32::from(ui::THEME.get() != 2);
+        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            h,
+            20,
+            (&dark as *const i32).cast(),
+            4,
+        );
+        for ctl in [pane, list] {
+            SetWindowTheme(
+                ctl,
+                if dark != 0 {
+                    w!("DarkMode_Explorer")
+                } else {
+                    w!("Explorer")
+                },
+                nil(),
+            );
+        }
+    };
+    style_controls();
     let hint = child(11, w!("STATIC"), "", 0x4080);
     SetWindowPos(
         hint,
@@ -289,10 +369,10 @@ unsafe fn run() -> anyhow::Result<()> {
         0,
         SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
     );
-    let sort = button(12, "Sort: default");
+    let sort = button(12, "Sort   ▾");
     let mut mode = 0;
     let sorts = [
-        ("Sort: default", ""),
+        ("Sort   ▾", ""),
         ("Newest first", "sort:new"),
         ("Largest first", "sort:size"),
         ("Name A–Z", "sort:name"),
@@ -373,6 +453,7 @@ unsafe fn run() -> anyhow::Result<()> {
     let mut poll = Instant::now();
     let mut pending = false;
     let mut last = Vec::new();
+    ui::LIST.set(list);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, nil(), 0, 0) > 0 {
         if msg.message == ACTION {
@@ -411,8 +492,8 @@ unsafe fn run() -> anyhow::Result<()> {
             }
             if msg.wParam == 53 {
                 let pt = POINT {
-                    x: (msg.lParam & 65535) as i32,
-                    y: ((msg.lParam >> 16) & 65535) as i32,
+                    x: (msg.lParam & 65535) as i32 - ui::left(),
+                    y: ((msg.lParam >> 16) & 65535) as i32 + 48,
                 };
                 if let Some(path) = STATE.with_borrow_mut(|b| b.hit(&db, &send, pt))
                     && let Err(e) = actions::reveal(&path)
@@ -448,12 +529,19 @@ unsafe fn run() -> anyhow::Result<()> {
                     let mut r = RECT::default();
                     GetClientRect(h, &mut r);
                     let (x, y) = (r.right, r.bottom);
+                    if x <= 0 || y <= 0 {
+                        continue;
+                    }
 
                     let l = ui::left();
-                    let t = ui::head();
+
                     for (i, n) in tabs.iter().enumerate() {
-                        MoveWindow(*n, 231 + i as i32 * 116, 10, 114, 38, 1);
-                        ShowWindow(*n, if t > 0 { SW_SHOW } else { SW_HIDE });
+                        MoveWindow(*n, 10, 12 + i as i32 * 43, l - 21, 41, 1);
+                        ShowWindow(*n, if l > 0 { SW_SHOW } else { SW_HIDE });
+                    }
+                    for (i, n) in roots.iter().enumerate() {
+                        MoveWindow(*n, 10, 191 + i as i32 * 36, l - 21, 35, 1);
+                        ShowWindow(*n, if l > 0 { SW_SHOW } else { SW_HIDE });
                     }
                     let search = TAB.get() == 50;
                     for ctl in [
@@ -477,14 +565,13 @@ unsafe fn run() -> anyhow::Result<()> {
                         dup,
                     ]
                     .into_iter()
-                    .chain(nav.iter().copied())
+                    .chain(filters)
+                    .chain([pane_title, clear])
                     {
                         let visible = search
-                            && (ctl != pane || inspecting)
+                            && (![pane, pane_title].contains(&ctl) || inspecting)
                             && (ctl != hint || HITS.with_borrow(|hits| hits.is_empty()))
-                            && (l > 0
-                                || ![tools, saved, fav, scan, preview_btn, dup].contains(&ctl)
-                                    && !nav.contains(&ctl));
+                            && (l > 0 || ![tools, saved, fav, scan, help, dup].contains(&ctl));
                         ShowWindow(ctl, if visible { SW_SHOW } else { SW_HIDE });
                     }
                     if !search {
@@ -492,31 +579,40 @@ unsafe fn run() -> anyhow::Result<()> {
                         InvalidateRect(h, nil(), 0);
                         continue;
                     }
-                    let ph = if inspecting { (y / 3).min(175) } else { 0 };
-                    for (ctrl, a, b, width, height) in [
-                        (edit, l + 54, t + 23, x - l - 360, 26),
-                        (help, x - 281, t + 15, 111, 40),
-                        (float, x - 160, t + 15, 145, 40),
-                        (info, l + 19, t + 68, x - l - 189, 26),
-                        (sort, x - 157, t + 62, 142, 32),
-                        (list, l + 12, t + 133, x - l - 24, y - t - 190 - ph),
-                        (pane, l + 12, y - 54 - ph, x - l - 24, ph),
-                        (hint, l + 24, t + 141, x - l - 70, 29),
-                        (status, l + 18, y - 37, x - l - 380, 25),
-                        (reveal, x - 341, y - 45, 151, 36),
-                        (prev, x - 182, y - 45, 92, 36),
-                        (next, x - 82, y - 45, 69, 36),
-                        (tools, 8, t + 432, 155, 35),
-                        (saved, 8, t + 360, 155, 35),
-                        (fav, 8, t + 396, 155, 35),
-                        (scan, 8, y - 49, 155, 38),
-                        (preview_btn, 8, t + 468, 155, 35),
-                        (dup, 8, t + 504, 155, 35),
+                    let pw = ui::preview_width(x);
+                    let width = x - l - 32 - pw;
+                    for (ctrl, a, b, w, ht) in [
+                        (edit, l + 52, 27, x - l - 116, 25),
+                        (clear, x - 56, 22, 35, 32),
+                        (filters[0], l + 16, 68, 155, 34),
+                        (filters[1], l + 174, 68, 110, 34),
+                        (filters[2], l + 287, 68, 135, 34),
+                        (sort, l + 425, 68, 145, 34),
+                        (preview_btn, x - 154, 68, 138, 34),
+                        (list, l + 16, 144, width, y - 221),
+                        (hint, l + 28, 150, width - 35, 48),
+                        (pane_title, x - pw + 10, 147, pw - 40, 47),
+                        (pane, x - pw + 10, 200, pw - 36, y - 287),
+                        (info, l + 16, y - 26, x - l - 432, 24),
+                        (status, l + 16, y - 64, x - l - 365, 25),
+                        (reveal, x - 330, y - 72, 136, 34),
+                        (prev, x - 189, y - 72, 98, 34),
+                        (next, x - 86, y - 72, 70, 34),
+                        (saved, 10, 415, 166, 34),
+                        (fav, 10, 450, 166, 34),
+                        (dup, 10, 485, 166, 34),
+                        (scan, 10, y - 151, 166, 34),
+                        (help, 10, y - 115, 166, 34),
+                        (tools, 10, y - 43, 166, 34),
+                        (
+                            float,
+                            if l > 0 { 10 } else { x - 440 },
+                            if l > 0 { y - 79 } else { y - 72 },
+                            if l > 0 { 166 } else { 104 },
+                            34,
+                        ),
                     ] {
-                        MoveWindow(ctrl, a, b, width, height, 1);
-                    }
-                    for (i, n) in nav.iter().enumerate() {
-                        MoveWindow(*n, 8, t + 41 + i as i32 * 32, 155, 32, 1);
+                        MoveWindow(ctrl, a, b, w.max(1), ht.max(1), 1);
                     }
                     if tabs.contains(&GetFocus()) {
                         SetFocus(edit);
@@ -529,7 +625,7 @@ unsafe fn run() -> anyhow::Result<()> {
                 }
                 13 => {
                     let items = [
-                        "Frost theme",
+                        "Graphite theme",
                         "Midnight theme",
                         "Sea glass theme",
                         "",
@@ -578,6 +674,7 @@ unsafe fn run() -> anyhow::Result<()> {
                         }
                         1..=3 => {
                             ui::THEME.set(cmd - 1);
+                            style_controls();
                             let _ = save_lines(&db, "theme", &[(cmd - 1).to_string()]);
                             RedrawWindow(
                                 h,
@@ -634,12 +731,49 @@ unsafe fn run() -> anyhow::Result<()> {
                 16 | 40 => {
                     if msg.wParam == 16 {
                         inspecting = !inspecting;
+                        ui::PREVIEW.set(inspecting);
+                        if inspecting && selected(list).is_none() {
+                            SendMessageW(list, LB_SETCURSEL, 0, 0);
+                        }
+                        label(
+                            preview_btn,
+                            if inspecting {
+                                "Close   F3"
+                            } else {
+                                "Preview   F3"
+                            },
+                        );
+                        if !inspecting {
+                            label(pane, "");
+                            label(pane_title, "");
+                            if GetFocus() == pane {
+                                SetFocus(list);
+                            }
+                        }
                         ShowWindow(pane, if inspecting { SW_SHOW } else { SW_HIDE });
                         PostMessageW(h, ACTION, 10, 0);
                     }
                     preview_seq += 1;
                     if inspecting {
-                        label(pane, "Select a local file to preview the first 8 KiB.");
+                        label(pane_title, "");
+                        label(pane, "Select a file to preview up to 8 KiB.");
+                        let idx = SendMessageW(list, LB_GETCURSEL, 0, 0);
+                        HITS.with_borrow(|v| {
+                            if let Some(hit) = v.get(idx as usize) {
+                                label(
+                                    pane_title,
+                                    &format!(
+                                        "{}\r\n{}",
+                                        hit.path.rsplit('\\').next().unwrap_or(""),
+                                        if hit.folder {
+                                            "Folder".into()
+                                        } else {
+                                            ui::size(hit.bytes)
+                                        }
+                                    ),
+                                );
+                            }
+                        });
                         if let Some(p) = selected(list) {
                             let _ = preview_tx.send((preview_seq, p));
                         }
@@ -671,10 +805,59 @@ unsafe fn run() -> anyhow::Result<()> {
                 }
                 20..=28 => {
                     ACTIVE.set(msg.wParam);
-                    for n in &nav {
-                        InvalidateRect(*n, nil(), 1);
-                    }
+                    label(filters[0], &format!("{}   ▾", NAV[msg.wParam - 20].0));
                     PostMessageW(h, ACTION, 1, 0);
+                }
+                32 => {
+                    label(edit, "");
+                    SetFocus(edit);
+                }
+                33 => {
+                    let opts = NAV.map(|n| n.0.to_owned());
+                    let i = popup(h, filters[0], &opts);
+                    if i > 0 {
+                        PostMessageW(h, ACTION, 19 + i, 0);
+                    }
+                }
+                34 | 35 => {
+                    let (opts, key) = if msg.wParam == 34 {
+                        (
+                            ["Any size", "min:1mb", "min:100mb", "min:1gb", "max:1mb"],
+                            "size",
+                        )
+                    } else {
+                        (
+                            ["Any date", "days:1", "days:7", "days:30", "days:365"],
+                            "days",
+                        )
+                    };
+                    let i = popup(h, filters[msg.wParam - 33], &opts.map(String::from));
+                    if i > 0 {
+                        apply_filter(edit, key, if i == 1 { "" } else { opts[i - 1] });
+                    }
+                }
+                60..=64 => {
+                    let mut i = msg.wParam - 60;
+                    if i == 4 && drives.len() > 4 {
+                        let choices: Vec<_> = drives[3..]
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect();
+                        let cmd = popup(h, roots[4], &choices);
+                        if cmd == 0 {
+                            continue;
+                        }
+                        i = cmd + 3;
+                    }
+                    if TAB.get() != 50 {
+                        PostMessageW(h, ACTION, 50, 0);
+                    }
+                    let value = if i == 0 {
+                        String::new()
+                    } else {
+                        format!("drive:{}", &drives[i - 1].display().to_string()[..1])
+                    };
+                    apply_filter(edit, "drive", &value);
                 }
                 9 => {
                     MessageBoxW(
@@ -689,6 +872,21 @@ unsafe fn run() -> anyhow::Result<()> {
                 1 | 3 | 4 | 41 => {
                     if msg.wParam == 1 {
                         duplicate = None;
+                        let q = input(edit).to_ascii_lowercase();
+                        let drive = q.split_whitespace().find_map(|t| t.strip_prefix("drive:"));
+                        let choice = drives
+                            .iter()
+                            .position(|p| {
+                                drive.is_some_and(|d| {
+                                    d.trim_end_matches([':', '\\'])
+                                        .eq_ignore_ascii_case(&p.display().to_string()[..1])
+                                })
+                            })
+                            .map_or(0, |i| (i + 1).min(4));
+                        ui::DRIVE.set(60 + choice);
+                        for ctl in &roots {
+                            InvalidateRect(*ctl, nil(), 0);
+                        }
                     }
                     offset = match msg.wParam {
                         3 => offset.saturating_sub(PAGE),
@@ -966,7 +1164,7 @@ unsafe fn run() -> anyhow::Result<()> {
                                 let n = found.len();
                                 HITS.set(found);
                                 SendMessageW(list, LB_SETCOUNT, n, 0);
-                                if n > 0 && GetFocus() == list {
+                                if n > 0 && (GetFocus() == list || inspecting) {
                                     SendMessageW(
                                         list,
                                         LB_SETCURSEL,
@@ -1009,6 +1207,7 @@ unsafe fn run() -> anyhow::Result<()> {
                             ShowWindow(list, SW_HIDE);
                         }
                         InvalidateRect(list, nil(), 1);
+                        InvalidateRect(h, nil(), 0);
                         if inspecting {
                             PostMessageW(h, ACTION, 40, 0);
                         }
@@ -1040,6 +1239,13 @@ unsafe fn run() -> anyhow::Result<()> {
             continue;
         }
         if msg.message == WM_KEYDOWN && TAB.get() == 50 {
+            if msg.hwnd == list
+                && msg.wParam == VK_UP as usize
+                && SendMessageW(list, LB_GETCURSEL, 0, 0) == 0
+            {
+                SetFocus(edit);
+                continue;
+            }
             match msg.wParam as u16 {
                 70 if GetKeyState(VK_CONTROL as i32) < 0 => {
                     SetFocus(edit);
