@@ -123,8 +123,28 @@ enum Event {
     Preview(usize, String),
     Rows(usize, Result<Vec<Hit>, String>, Duration),
 }
+unsafe fn fixed_drives() -> Vec<PathBuf> {
+    (b'A'..=b'Z')
+        .map(|d| format!("{}:\\", d as char))
+        .filter(|d| GetDriveTypeW(wide(d).as_ptr()) == 3)
+        .map(Into::into)
+        .collect()
+}
 unsafe fn run() -> anyhow::Result<()> {
     let db = database()?;
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mft")) {
+        let total = build_mft(&db, &fixed_drives())?;
+        MessageBoxW(
+            nil(),
+            wide(&format!(
+                "MFT snapshot complete. {total} records. Search with mft:name."
+            ))
+            .as_ptr(),
+            w!("Better Search"),
+            MB_OK,
+        );
+        return Ok(());
+    }
     ui::THEME.set(
         lines(&db, "theme")
             .first()
@@ -185,12 +205,7 @@ unsafe fn run() -> anyhow::Result<()> {
         w!("filename   ext:rs   ~typo   mft:name") as _,
     );
     SendMessageW(edit, EM_SETMARGINS, 3, 0x80008);
-    let drives: Vec<PathBuf> = (b'A'..=b'Z')
-        .map(|d| format!("{}:\\", d as char))
-        .filter(|d| GetDriveTypeW(wide(d).as_ptr()) == 3)
-        .map(Into::into)
-        .collect();
-
+    let drives = fixed_drives();
     let button = |id, t: &str| child(id, w!("BUTTON"), t, WS_TABSTOP | BS_OWNERDRAW as u32);
     let scan = button(2, "Index drives");
     let prev = button(3, "Previous");
@@ -399,10 +414,40 @@ unsafe fn run() -> anyhow::Result<()> {
                         "Search MFT snapshot",
                         "Fuzzy search",
                         "Toggle rebuild compression",
+                        "Rebuild MFT snapshot (UAC)",
                     ]
                     .map(String::from);
                     let cmd = popup(h, tools, &items);
                     match cmd {
+                        14 => {
+                            if MessageBoxW(
+                                h,
+                                w!(
+                                    "Create a separate name-only snapshot of fixed NTFS drives? It may include protected filenames and replaces the previous MFT snapshot. Windows will ask for elevation."
+                                ),
+                                w!("MFT snapshot"),
+                                MB_OKCANCEL,
+                            ) == IDOK
+                            {
+                                let exe = std::env::current_exe()?;
+                                let r = windows_sys::Win32::UI::Shell::ShellExecuteW(
+                                    h,
+                                    w!("runas"),
+                                    wide(&exe.to_string_lossy()).as_ptr(),
+                                    w!("--mft"),
+                                    std::ptr::null(),
+                                    SW_SHOWNORMAL,
+                                );
+                                label(
+                                    status,
+                                    if (r as usize) > 32 {
+                                        "MFT job launched"
+                                    } else {
+                                        "Elevation unavailable"
+                                    },
+                                );
+                            }
+                        }
                         1..=3 => {
                             ui::THEME.set(cmd - 1);
                             let _ = save_lines(&db, "theme", &[(cmd - 1).to_string()]);

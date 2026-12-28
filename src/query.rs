@@ -157,7 +157,17 @@ pub fn query(
             (3..=255).contains(&letters.len()),
             "Use 3–255 characters after ~"
         );
-        if letters.len() >= 7 {
+        if letters.len() == 6 {
+            // A transposition across the split can change both trigrams.
+            let mut swapped = letters.clone();
+            swapped.swap(2, 3);
+            fts.push(format!(
+                "({} OR {} OR {})",
+                phrase(&letters[..3].iter().collect::<String>()),
+                phrase(&letters[3..].iter().collect::<String>()),
+                phrase(&swapped.iter().collect::<String>())
+            ));
+        } else if letters.len() >= 7 {
             let side = (letters.len() - 1) / 2;
             fts.push(format!(
                 "({} OR {})",
@@ -256,6 +266,7 @@ mod regression {
         build(&db, &[root], |_| true)?;
         let hits = query(&db, "type:code sort:size", 0, None)?;
         assert_eq!(hits.iter().map(|h| h.bytes).collect::<Vec<_>>(), [20, 9, 3]);
+        assert_eq!(search(&db, "~moudle", 0)?.len(), 3);
         assert_eq!(search(&db, "module ext:rs", 0)?.len(), 1);
         assert_eq!(search(&db, "module type:code", 0)?.len(), 2);
         assert_eq!(search(&db, "module ext:c", 0)?.len(), 1);
