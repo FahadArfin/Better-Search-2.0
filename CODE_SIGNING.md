@@ -1,6 +1,6 @@
 # Code signing policy
 
-**Current status** · Windows previews through v0.4.19 are unsigned. The project is seeking free signing through the SignPath Foundation. The integration is staged. Check each [release](https://github.com/FahadArfin/Better-Search-2.0/releases) for its signing status.
+**Current status** · Windows previews through v0.4.19 are unsigned. The project applied to the SignPath Foundation on December 28, 2026. The integration is staged. Check each [release](https://github.com/FahadArfin/Better-Search-2.0/releases) for its signing status.
 
 For releases approved and signed under the program, the attribution is “Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).” This attribution does not imply approval of existing builds.
 

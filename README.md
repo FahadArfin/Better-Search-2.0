@@ -73,7 +73,7 @@ Screenshots show v0.4.17 with a sample project and a filtered live process view.
 
 **SSD-friendly mode** is on by default. Journal checks wait 60–180 seconds between passes. Use **Refresh** to check now or **Settings → Read / write activity** to see session counters. [How background updates work](GUIDE.md#background-io)
 
-**Code signing policy** · We are seeking free signing through the SignPath Foundation. Current previews are unsigned. [Review the signing process](CODE_SIGNING.md) before downloading.
+**Code signing policy** · We applied to the SignPath Foundation for free signing. Current previews are unsigned. [Review the signing process](CODE_SIGNING.md) before downloading.
 
 **Updates** · Use **Update** in the sidebar to check GitHub. Download the optional CLI separately.
 
