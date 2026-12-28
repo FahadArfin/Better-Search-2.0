@@ -25,6 +25,38 @@ fn main() -> Result<()> {
                 })?
             );
         }
+        Some("duplicates") => {
+            let path = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("Provide a file"))?;
+            for h in duplicates(&db, &std::path::absolute(path)?, 0, None)?
+                .iter()
+                .take(PAGE)
+            {
+                println!("{}", h.path);
+            }
+        }
+        Some("cache") => {
+            let n = args.next().unwrap_or_default().parse::<i64>()?;
+            anyhow::ensure!((1..=32).contains(&n), "Use 1–32 MiB");
+            save_lines(&db, "cache", &[n.to_string()])?;
+        }
+        Some("compress") => {
+            let v = args.next().unwrap_or_default();
+            anyhow::ensure!(matches!(v.as_str(), "on" | "off"), "Use on or off");
+            compress(&db, v == "on")?;
+            save_lines(&db, "compression", &[v])?;
+        }
+        Some("exclude") => {
+            let path = std::path::absolute(
+                args.next()
+                    .ok_or_else(|| anyhow::anyhow!("Provide a directory"))?,
+            )?;
+            println!(
+                "Excluded: {}. Rebuild the index.",
+                toggle(&db, "exclude", &path.to_string_lossy())?
+            );
+        }
         Some("find") => {
             for p in search(&db, &args.collect::<Vec<_>>().join(" "), 0)?
                 .iter()

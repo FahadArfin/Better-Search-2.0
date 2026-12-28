@@ -151,7 +151,28 @@ pub fn query(
         }
     }
     let text = terms.join(" ");
-    if text.chars().count() >= 3 {
+    if let Some(term) = text.strip_prefix('~') {
+        let letters = term.to_lowercase().chars().collect::<Vec<_>>();
+        ensure!(
+            (3..=255).contains(&letters.len()),
+            "Use 3–255 characters after ~"
+        );
+        if letters.len() >= 7 {
+            let side = (letters.len() - 1) / 2;
+            fts.push(format!(
+                "({} OR {})",
+                phrase(&letters[..side].iter().collect::<String>()),
+                phrase(&letters[letters.len() - side..].iter().collect::<String>())
+            ));
+        }
+        c.create_scalar_function(
+            "near_name",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            move |ctx| Ok(inspect::near(&ctx.get::<String>(0)?, &letters)),
+        )?;
+        predicates.push("near_name(i.name)".into());
+    } else if text.chars().count() >= 3 {
         fts.push(phrase(&text));
         fts.extend(suffix_matches);
     } else if !text.is_empty() {

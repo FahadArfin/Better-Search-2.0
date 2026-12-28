@@ -1,3 +1,5 @@
+mod inspect;
+pub use inspect::{duplicates, preview};
 mod live;
 mod mft;
 pub use mft::build_mft;
