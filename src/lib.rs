@@ -156,6 +156,8 @@ pub fn build(
         ],
     )?;
     c.execute_batch("COMMIT;")?;
+    sort_indexes(&c, || progress(stats))?;
+    ensure!(progress(stats), "Cancelled");
     c.close().map_err(|(_, e)| e)?;
     fs::File::options().write(true).open(&tmp)?.sync_all()?;
     tmp.persist(db)?;
@@ -180,6 +182,25 @@ pub fn scope(db: &Path) -> Result<String> {
 pub const PAGE: usize = 200;
 mod query;
 pub use query::{Hit, query, search};
+
+fn sort_indexes(c: &Connection, mut keep_going: impl FnMut() -> bool) -> Result<()> {
+    for ddl in [
+        "CREATE INDEX IF NOT EXISTS newest ON items(modified DESC,id)",
+        "CREATE INDEX IF NOT EXISTS largest ON items(size DESC,id)",
+        "CREATE INDEX IF NOT EXISTS alphabetical ON items(name COLLATE NOCASE,id)",
+    ] {
+        ensure!(keep_going(), "Cancelled");
+        c.execute_batch(ddl)?;
+    }
+    Ok(())
+}
+pub fn optimize(db: &Path) -> Result<()> {
+    let _guard = lock(db)?;
+    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    c.execute_batch("PRAGMA cache_size=-8192; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;")?;
+    sort_indexes(&c, || true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
