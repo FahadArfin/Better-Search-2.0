@@ -2,6 +2,58 @@ use super::*;
 use rusqlite::OptionalExtension;
 use std::collections::HashMap;
 
+// SQLite maintains indexes and fires UPDATE OF triggers based on the SET list.
+// An allocation-only edit must not rewrite either sort index.
+fn update_metadata(
+    c: &Connection,
+    id: i64,
+    old: (i64, i64, Option<i64>),
+    new: (i64, i64, i64),
+) -> Result<()> {
+    let sql = match (old.0 != new.0, old.1 != new.1, old.2 != Some(new.2)) {
+        (false, false, false) => return Ok(()),
+        (false, true, false) => "UPDATE items SET modified=?2 WHERE id=?4",
+        (false, false, true) => "UPDATE items SET allocated=?3 WHERE id=?4",
+        (false, true, true) => "UPDATE items SET modified=?2,allocated=?3 WHERE id=?4",
+        (true, false, _) => "UPDATE items SET size=?1,allocated=?3 WHERE id=?4",
+        (true, true, _) => "UPDATE items SET size=?1,modified=?2,allocated=?3 WHERE id=?4",
+    };
+    c.prepare_cached(sql)?
+        .execute(params![new.0, new.1, new.2, id])?;
+    Ok(())
+}
+
+// Keep only a bounded set of recurring folders. Age out one-off paths under churn.
+#[derive(Default)]
+struct HotFolders(HashMap<String, u64>);
+impl HotFolders {
+    fn record(&mut self, path: &str) {
+        if let Some(n) = self.0.get_mut(path) {
+            *n += 1;
+            return;
+        }
+        if self.0.len() == 128 {
+            self.0.retain(|_, n| {
+                *n -= 1;
+                *n > 0
+            });
+            return;
+        }
+        if path.len() <= 1024 {
+            self.0.insert(path.to_owned(), 1);
+        }
+    }
+    fn summary(&self) -> String {
+        let mut rows: Vec<_> = self.0.iter().collect();
+        rows.sort_unstable_by_key(|(path, n)| (std::cmp::Reverse(**n), *path));
+        rows.iter()
+            .take(5)
+            .map(|(path, n)| format!("{n} × {path}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 impl Scan<'_> {
     fn remove(&mut self, id: i64, name: &str, folder: bool) -> Result<()> {
         if folder {
@@ -82,18 +134,12 @@ impl Scan<'_> {
                     } else {
                         e.allocated
                     };
-                    if size != e.size || allocated != Some(disk) {
-                        self.c
-                            .prepare_cached(
-                                "UPDATE items SET size=?,modified=?,allocated=? WHERE id=?",
-                            )?
-                            .execute(params![e.size, e.modified, disk, id])?;
-                    } else if modified != e.modified {
-                        // Timestamp edits do not invalidate subtree totals.
-                        self.c
-                            .prepare_cached("UPDATE items SET modified=? WHERE id=?")?
-                            .execute(params![e.modified, id])?;
-                    }
+                    update_metadata(
+                        self.c,
+                        id,
+                        (size, modified, allocated),
+                        (e.size, e.modified, disk),
+                    )?;
                     return Ok(());
                 }
             }
@@ -192,6 +238,7 @@ pub struct LiveIndex {
     buffer: Vec<u8>,
     positions: HashMap<String, (i64, i64, i64)>,
     file: Option<i64>,
+    hot: HotFolders,
     pub commits: u64,
     pub changed: usize,
     retry_after: HashMap<String, i64>,
@@ -202,12 +249,33 @@ pub fn sync(db: &Path) -> Result<usize> {
 }
 
 impl LiveIndex {
+    pub fn busy_folders(&self) -> String {
+        self.hot.summary()
+    }
+
+    // Probe only journal headers while the write budget delays a scan. Act well
+    // before wraparound and include progress that is still only in memory.
+    pub fn journal_pressure(&self) -> bool {
+        self.positions.iter().any(
+            |(drive, &(id, base, _))| match ntfs::journal(Path::new(drive)) {
+                Ok((current, first, end)) => {
+                    current != id
+                        || base < first
+                        || base > end
+                        || end - base >= ((end - first) / 4).max(1 << 20)
+                }
+                Err(_) => true,
+            },
+        )
+    }
+
     pub fn sync(&mut self, db: &Path) -> Result<usize> {
         self.changed = 0;
         let _guard = lock(db)?;
         let file = ntfs::info(&fs::File::open(db)?)?;
         if self.file.replace(file) != Some(file) {
             self.positions.clear();
+            self.hot = HotFolders::default();
             self.retry_after.clear();
         }
         let mut c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -263,12 +331,13 @@ impl LiveIndex {
                 },
             );
         }
+        self.positions.insert(drive.clone(), (j, persisted, cursor));
         while cursor < end || !retry.is_empty() {
             self.buffer.resize(256 * 1024, 0);
             let mut parents = retry.clone();
-            // Bound each transaction to four journal blocks, coalescing repeated parents.
-            for _ in 0..4 {
-                if cursor >= end {
+            // Reuse one block across bursts. Stop at a block boundary to keep the cursor atomic.
+            for _ in 0..64 {
+                if cursor >= end || parents.len() >= 2048 {
                     break;
                 }
                 let next = ntfs::changed(root, j, cursor, &mut self.buffer, &mut parents)?;
@@ -292,6 +361,7 @@ impl LiveIndex {
                 skip: saved_exclusions(&tx)?.unwrap_or_else(|| lines(db, "exclude")),
             };
             let mut changed = 0;
+            let mut recent = Vec::new();
             let before_batch = tx.total_changes();
             for frn in parents {
                 let dirs = tx
@@ -304,7 +374,12 @@ impl LiveIndex {
                 for (id, path) in dirs {
                     let before = tx.total_changes();
                     accessible &= scan.refresh(id, Path::new(&path), &drive, frn)?;
-                    changed += usize::from(tx.total_changes() != before);
+                    if tx.total_changes() != before {
+                        changed += 1;
+                        if recent.len() < 128 && path.len() <= 1024 {
+                            recent.push(path);
+                        }
+                    }
                 }
                 if !accessible && !retry.contains(&frn) {
                     tx.execute_batch("CREATE TABLE IF NOT EXISTS pending_dirs(drive TEXT,frn INTEGER,PRIMARY KEY(drive,frn)) WITHOUT ROWID")?;
@@ -333,13 +408,16 @@ impl LiveIndex {
             // checkpoint only after a quarter of the retained journal (minimum 1 MiB).
             let checkpoint = tx.total_changes() != before_batch
                 || cursor - persisted >= ((end - first) / 4).max(1 << 20);
-            if checkpoint {
+            if checkpoint && persisted != cursor {
                 tx.execute(
                     "UPDATE volumes SET cursor=? WHERE drive=?",
                     params![cursor, drive],
                 )?;
             }
             tx.commit()?;
+            for path in recent {
+                self.hot.record(&path);
+            }
             if checkpoint {
                 persisted = cursor;
                 self.commits += 1;
@@ -354,6 +432,48 @@ impl LiveIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn touches_only_affected_indexes() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY,size,modified,allocated);
+        INSERT INTO items VALUES(1,1,2,3);
+        CREATE TABLE audit(k);
+        CREATE TRIGGER m AFTER UPDATE OF modified ON items BEGIN INSERT INTO audit VALUES('m'); END;
+        CREATE TRIGGER s AFTER UPDATE OF size ON items BEGIN INSERT INTO audit VALUES('s'); END;",
+        )?;
+        for mask in 0..8 {
+            c.execute_batch("UPDATE items SET size=1,modified=2,allocated=3;DELETE FROM audit;")?;
+            let new = (1 + (mask & 1), 2 + (mask & 2), 3 + (mask & 4));
+            let before = c.total_changes();
+            update_metadata(&c, 1, (1, 2, Some(3)), new)?;
+            assert_eq!(
+                c.query_row("SELECT size,modified,allocated FROM items", [], |r| Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?
+                )))?,
+                new
+            );
+            assert_eq!(
+                c.total_changes() - before,
+                u64::from(mask != 0) + (mask & 3).count_ones() as u64
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_hot_folders() {
+        let mut hot = HotFolders::default();
+        for n in 0..1000 {
+            hot.record("frequent");
+            hot.record(&n.to_string());
+        }
+        assert!(hot.0.len() <= 128);
+        assert!(hot.summary().lines().next().unwrap().ends_with("frequent"));
+    }
+
     #[test]
     fn coalesces_edits_and_skips_noop_writes() -> Result<()> {
         let tmp = tempfile::tempdir()?;
