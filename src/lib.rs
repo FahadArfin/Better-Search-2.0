@@ -1,26 +1,98 @@
+mod ntfs;
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, params};
 use std::{
     env, fs,
     path::{Path, PathBuf},
 };
-use walkdir::WalkDir;
-
 pub fn database() -> Result<PathBuf> {
     let dir = PathBuf::from(
         env::var_os("LOCALAPPDATA").ok_or_else(|| anyhow::anyhow!("Missing LOCALAPPDATA"))?,
     )
     .join("BetterSearch");
     fs::create_dir_all(&dir)?;
-    Ok(dir.join("files.sqlite"))
+    Ok(dir.join("index-v2.sqlite"))
 }
-
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Stats {
     pub entries: i64,
     pub skipped: i64,
 }
-
+fn lock(db: &Path) -> Result<fs::File> {
+    let f = fs::File::create(db.with_extension("lock"))?;
+    f.try_lock().map_err(|_| anyhow::anyhow!("Index busy"))?;
+    Ok(f)
+}
+fn add(c: &Connection, parent: i64, e: &ntfs::Entry) -> Result<i64> {
+    c.prepare_cached("INSERT INTO items(parent,name,kind,size,modified) VALUES(?,?,?,?,?)")?
+        .execute(params![parent, e.name, e.kind, e.size, e.modified])?;
+    let id = c.last_insert_rowid();
+    c.prepare_cached("INSERT INTO names(rowid,name) VALUES(?,?)")?
+        .execute(params![id, e.name])?;
+    Ok(id)
+}
+fn prefix(path: &Path) -> String {
+    format!("{}\\", path.to_string_lossy().trim_end_matches('\\'))
+}
+struct Scan<'a> {
+    c: &'a Connection,
+    db: &'a Path,
+    stats: Stats,
+    buf: Vec<u64>,
+    progress: &'a mut dyn FnMut(Stats) -> bool,
+    batch: bool,
+}
+impl Scan<'_> {
+    fn walk(&mut self, root: PathBuf, id: i64, drive: &str) -> Result<()> {
+        let mut queue = vec![(root, id)];
+        while let Some((path, parent)) = queue.pop() {
+            let file = match ntfs::open(&path, 129) {
+                Ok(f) => f,
+                Err(e) if parent < 0 => return Err(e.into()),
+                Err(_) => {
+                    self.stats.skipped += 1;
+                    continue;
+                }
+            };
+            let frn = ntfs::info(&file)?;
+            let pre = prefix(&path);
+            self.c
+                .prepare_cached("INSERT INTO dirs(id,drive,frn,path) VALUES(?,?,?,?)")?
+                .execute(params![parent, drive, frn, pre])?;
+            let result = ntfs::entries(&file, &mut self.buf, |e| {
+                if e.name.is_empty() {
+                    self.stats.skipped += 1;
+                    return Ok(());
+                }
+                if e.kind == 1 && path.join(&e.name) == self.db {
+                    return Ok(());
+                }
+                let id = add(self.c, parent, &e)?;
+                if e.kind == 1 {
+                    queue.push((path.join(e.name), id))
+                } else if e.kind == 2 {
+                    self.stats.skipped += 1
+                }
+                self.stats.entries += 1;
+                if self.stats.entries % 8192 == 0 {
+                    ensure!((self.progress)(self.stats), "Cancelled");
+                    if self.batch {
+                        self.c.execute_batch("COMMIT; BEGIN;")?;
+                    }
+                }
+                Ok(())
+            });
+            if let Err(err) = result {
+                if err.is::<std::io::Error>() && parent >= 0 {
+                    self.stats.skipped += 1;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+}
 pub fn build(
     db: &Path,
     roots: &[PathBuf],
@@ -31,59 +103,47 @@ pub fn build(
         "Choose accessible absolute folder paths"
     );
     let dir = db.parent().unwrap();
-    let _lock = fs::File::create(dir.join("build.lock"))?;
-    _lock
-        .try_lock()
-        .map_err(|_| anyhow::anyhow!("Index build already running"))?;
+    let _guard = lock(db)?;
     let tmp = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
-    let mut c = Connection::open(&tmp)?;
-    c.execute_batch(
-        "PRAGMA cache_size=-4096; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;
-        PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
-        CREATE VIRTUAL TABLE files USING fts5(name, path UNINDEXED, tokenize='trigram');
-        CREATE TABLE stats(entries INTEGER, skipped INTEGER, scope TEXT);",
-    )?;
-    let mut stats = Stats::default();
-    let mut tx = c.transaction()?;
-    for root in roots {
-        let mut walk = WalkDir::new(root).follow_links(false).into_iter();
-        while let Some(item) = walk.next() {
-            let Ok(e) = item else {
-                stats.skipped += 1;
-                continue;
-            };
-            if e.depth() == 0 {
-                continue;
-            }
-            if e.path() == dir {
-                walk.skip_current_dir();
-                continue;
-            }
-            if e.file_type().is_dir() {
-                use std::os::windows::fs::MetadataExt;
-                if e.metadata().is_ok_and(|m| m.file_attributes() & 0x400 != 0) {
-                    walk.skip_current_dir();
-                    stats.skipped += 1;
-                }
-            }
-            let (Some(name), Some(path)) = (e.file_name().to_str(), e.path().to_str()) else {
-                stats.skipped += 1;
-                continue;
-            };
-            tx.prepare_cached("INSERT INTO files VALUES(?1,?2)")?
-                .execute([name, path])?;
-            stats.entries += 1;
-            if stats.entries % 2048 == 0 {
-                ensure!(progress(stats), "Cancelled");
-                tx.commit()?;
-                tx = c.transaction()?;
-            }
+    let c = Connection::open(&tmp)?;
+    c.execute_batch("PRAGMA cache_size=-8192; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;
+ PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
+ CREATE TABLE items(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,kind INTEGER,size INTEGER,modified INTEGER);
+ CREATE INDEX children ON items(parent);
+ CREATE TABLE dirs(id INTEGER PRIMARY KEY,drive TEXT,frn INTEGER,path TEXT);
+ CREATE INDEX refs ON dirs(drive,frn);
+ CREATE VIRTUAL TABLE names USING fts5(name,content='items',content_rowid='id',tokenize='trigram',columnsize=0);
+ CREATE TABLE volumes(drive TEXT PRIMARY KEY,journal INTEGER,cursor INTEGER);
+ CREATE TABLE stats(entries INTEGER,skipped INTEGER,scope TEXT);
+ BEGIN;")?;
+    let mut scan = Scan {
+        c: &c,
+        db: dir,
+        stats: Stats::default(),
+        buf: vec![0; 8192],
+        progress: &mut progress,
+        batch: true,
+    };
+    for (i, root) in roots.iter().enumerate() {
+        let drive = root
+            .ancestors()
+            .last()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        if let Ok((j, _, cursor)) = ntfs::journal(Path::new(&drive)) {
+            c.execute(
+                "INSERT OR IGNORE INTO volumes VALUES(?,?,?)",
+                params![drive, j, cursor],
+            )?;
         }
+        scan.walk(root.clone(), -1 - i as i64, &drive)?;
     }
+    let stats = scan.stats;
     ensure!(progress(stats), "Cancelled");
-    tx.execute(
-        "INSERT INTO stats VALUES(?1,?2,?3)",
-        rusqlite::params![
+    c.execute(
+        "INSERT INTO stats VALUES(?,?,?)",
+        params![
             stats.entries,
             stats.skipped,
             roots
@@ -93,13 +153,12 @@ pub fn build(
                 .join(", ")
         ],
     )?;
-    tx.commit()?;
+    c.execute_batch("COMMIT;")?;
     c.close().map_err(|(_, e)| e)?;
     fs::File::options().write(true).open(&tmp)?.sync_all()?;
     tmp.persist(db)?;
     Ok(stats)
 }
-
 fn reader(db: &Path) -> Result<Connection> {
     let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     c.execute_batch("PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;")?;
@@ -121,12 +180,12 @@ pub fn search(db: &Path, q: &str, offset: usize) -> Result<Vec<String>> {
     let c = reader(db)?;
     let (sql, key) = if q.chars().count() >= 3 {
         (
-            "SELECT path FROM files WHERE files MATCH ?1 LIMIT ?2 OFFSET ?3",
+            "SELECT d.path||i.name FROM names JOIN items i ON names.rowid=i.id JOIN dirs d ON i.parent=d.id WHERE names MATCH ?1 LIMIT ?2 OFFSET ?3",
             format!("\"{}\"", q.replace('"', "\"\"")),
         )
     } else {
         (
-            "SELECT path FROM files WHERE instr(lower(name),lower(?1))>0 LIMIT ?2 OFFSET ?3",
+            "SELECT d.path||i.name FROM items i JOIN dirs d ON i.parent=d.id WHERE instr(lower(i.name),lower(?1))>0 LIMIT ?2 OFFSET ?3",
             q.to_string(),
         )
     };
