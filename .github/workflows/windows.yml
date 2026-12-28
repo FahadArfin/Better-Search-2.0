@@ -5,6 +5,8 @@ permissions:
 jobs:
   verify:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
     steps:
       - uses: actions/checkout@v6
       - run: rustc --version --verbose
@@ -12,4 +14,49 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --release
       - run: cargo build --locked --release
+      - name: Prepare an unpublished version
+        id: package
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'FahadArfin/Better-Search-2.0'
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = $metadata.packages[0].version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a numbered version' }
+          $tag = git ls-remote --tags origin "refs/tags/v$version"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check remote tags' }
+          if ($tag) { Write-Host "v$version is already tagged"; exit 0 }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item target/release/better-search.exe,target/release/bs.exe dist
+          Get-ChildItem dist/*.exe | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.package.outputs.version != ''
+        with:
+          name: windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.verify.outputs.version != ''
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    concurrency: preview-${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64
+          path: dist
+      - name: Release tested binaries
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          $notes = 'Portable Windows x64 preview, unsigned. Download better-search.exe to get started. From v0.4.2 onward, use Update above Settings for future desktop releases. The CLI is optional.'
+          gh release create "v$env:VERSION" dist/better-search.exe dist/bs.exe dist/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Better Search $env:VERSION for Windows" --prerelease --notes $notes --generate-notes
 

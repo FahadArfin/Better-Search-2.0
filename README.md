@@ -2,7 +2,7 @@
 
 A native Windows file finder written in Rust. Search a disk-backed index, monitor NTFS changes and inspect results without keeping millions of names in the application heap.
 
-[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.1/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.1)
+[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.2/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.2)
 
 ![Graphite desktop with a sample directory](preview.png)
 
@@ -11,6 +11,14 @@ A native Windows file finder written in Rust. Search a disk-backed index, monito
 Launch **better-search.exe** as a normal user. The portable preview is unsigned. Select **Index drives** to review the drive letters and build the live index. Rebuild older indexes once for Storage and allocation data. A rebuild uses temporary disk space and keeps the previous snapshot available until replacement.
 
 The app polls supported NTFS journals about every five seconds while open and replays available records at startup. Rebuild after a journal gap or changes to exclusions. Drives without readable journals require a manual refresh. Selection, scrolling, sorting and later pages can defer visible refresh. Repeat a query to refresh the view.
+
+## Updating the desktop app
+
+**On v0.4.1 and earlier**, close Better Search and download the Windows executable above once. Run it from a folder you can write to. Your index, saved searches and settings stay in the same user profile.
+
+**Starting with v0.4.2**, click **Update** above Settings in the full sidebar. This checks GitHub on demand. If a newer numbered release is available, including previews, Better Search downloads it, verifies the byte count and SHA-256 from GitHub, waits for index writes and restarts. The app reports **Up to date** if there is nothing to install. No update service runs in the background. Update the optional **bs.exe** CLI separately.
+
+The updater trusts this repository and GitHub over HTTPS. The checksum verifies the published file, not the identity of its publisher. These builds are unsigned. The old executable stays beside the app with a versioned .bak suffix. If launching the replacement fails, the updater attempts to restore it. To roll back manually, close Better Search, move the new executable aside, and rename the backup to the original filename.
 
 ## Controls
 
@@ -108,5 +116,9 @@ cargo test --locked --release
 cargo build --locked --release
 .\target\release\better-search.exe
 ~~~
+
+## Publishing a preview
+
+Bump the three-part version in Cargo.toml, refresh Cargo.lock and update the download links together. A push to main runs Windows checks. If the matching version tag is unused, the release job publishes the verified build and checksums as a GitHub prerelease. Existing tags are left untouched. Pull requests and other branches only run verification. Run the optional online smoke test with **cargo test --locked --release --bin better-search github_download -- --ignored**.
 
 Projects studied for interaction and indexing ideas include [FSearch](https://github.com/cboxdoerfer/fsearch), [fd](https://github.com/sharkdp/fd), [Lisdir](https://github.com/enricoottavoita/lisdir) and [Arama](https://github.com/mahmutka/arama).
