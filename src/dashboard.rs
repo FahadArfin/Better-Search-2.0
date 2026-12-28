@@ -1,6 +1,8 @@
 use super::*;
 #[path = "ring.rs"]
 mod ring;
+#[path = "tree.rs"]
+pub mod tree;
 use std::cell::{Cell, RefCell};
 use storage::{Folder, Node};
 use ui::{colors, fill, rect, size, text};
@@ -10,6 +12,8 @@ thread_local! {
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Jump {
+    Tree(usize),
+    TreeSort(storage::Order),
     Root(i64),
     Child(usize),
     Nested(usize),
@@ -42,7 +46,7 @@ const UNROLL: f32 = 0.78;
 pub struct Board {
     pub icons: icons::Icons,
     pub folder: Folder,
-    capacities: Vec<(u64, u64)>,
+    capacities: Vec<(String, f64, Option<i64>)>,
     pub error: String,
     pub system: monitor::Sample,
     samples: Vec<(Instant, [Option<f64>; 4])>,
@@ -68,6 +72,7 @@ pub struct Board {
     focus: Option<(u32, u64)>,
     hover: Option<Jump>,
     page: usize,
+    tree: tree::Tree,
 }
 impl Board {
     // Reuse the last complete dashboard during quick tab changes, without
@@ -133,6 +138,7 @@ impl Board {
         self.expire_hidden();
         self.error.clear();
         self.trail.clear();
+        self.tree = tree::Tree::default();
         self.page = 0;
     }
     pub fn load(&mut self, db: PathBuf, tx: mpsc::Sender<Event>) {
@@ -166,17 +172,49 @@ impl Board {
     pub fn finish(&mut self, folder: Folder) {
         self.depth = self.trail.len().saturating_sub(1);
         // Capture once per navigation or refresh, never once per animation frame.
-        self.capacities = folder
-            .roots
-            .iter()
-            .map(|n| {
-                let (mut total, mut free) = (0, 0);
-                unsafe {
-                    GetDiskFreeSpaceExW(wide(&n.name).as_ptr(), nil(), &mut total, &mut free);
+        let mut volumes = unsafe { fixed_drives() };
+        for root in &folder.roots {
+            if let Some(letter) = root.name.get(..2).filter(|v| v.ends_with(':')) {
+                let volume = PathBuf::from(format!("{}\\", letter.to_ascii_uppercase()));
+                if !volumes.contains(&volume) {
+                    volumes.push(volume);
                 }
-                (total, free)
+            }
+        }
+        volumes.sort();
+        self.capacities = volumes
+            .into_iter()
+            .filter_map(|volume| {
+                let (mut total, mut free) = (0, 0);
+                let path = volume.to_string_lossy();
+                unsafe {
+                    GetDiskFreeSpaceExW(wide(&path).as_ptr(), nil(), &mut total, &mut free);
+                }
+                if total == 0 {
+                    return None;
+                }
+                let label = path[..2].to_owned();
+                let mut roots = folder.roots.iter().filter(|n| {
+                    n.name
+                        .get(..2)
+                        .is_some_and(|v| v.eq_ignore_ascii_case(&label))
+                });
+                let target = roots
+                    .next()
+                    .map(|n| n.id)
+                    .filter(|_| roots.next().is_none());
+                Some((
+                    label,
+                    total.saturating_sub(free) as f64 / total as f64,
+                    target,
+                ))
             })
             .collect();
+        self.tree.reset(
+            self.trail.last().and_then(|v| v.0),
+            folder.count,
+            folder.total,
+        );
         self.folder = folder;
         self.last_storage = Some(Instant::now());
         self.hover = None;
@@ -315,6 +353,20 @@ impl Board {
         }
         self.hover = None;
         match j {
+            Jump::Tree(pos) => {
+                if !self.loading {
+                    return self.tree.toggle(pos);
+                }
+                return None;
+            }
+            Jump::TreeSort(order) => {
+                if !self.loading {
+                    self.epoch += 1;
+                    self.tree
+                        .sort(order, self.epoch, !self.logical, db.to_owned(), tx.clone());
+                }
+                return None;
+            }
             Jump::Root(id) => {
                 self.trail = vec![(None, 0), (Some(id), 0)];
             }
@@ -549,41 +601,26 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         );
         return;
     }
-    let width = (x - 44) / f.roots.len() as i32;
-    for (i, n) in f.roots.iter().enumerate() {
+    let width = (x - 44) / b.capacities.len().max(1) as i32;
+    for (i, (label, used, target)) in b.capacities.iter().enumerate() {
         let a = 28 + i as i32 * width;
-        let r = rect(a, 113, width - 12, 94);
-        let (total, free) = b.capacities[i];
-        let used = total.saturating_sub(free);
-        let frac = used as f64 / total.max(1) as f64;
-        let active = f.path.starts_with(&n.name);
-        fill(dc, r, if active { accent } else { line }, 7);
-        fill(dc, rect(a + 2, 115, width - 16, 90), card, 6);
+        let r = rect(a, 113, width - 12, 42);
+        let action = target.map(Jump::Root);
+        let active = f.path.starts_with(label) || action.is_some() && action == b.hover;
+        fill(dc, r, if active { colors()[5] } else { card }, 6);
         text(
             dc,
-            rect(a + 17, 120, width - 45, 31),
-            &format!("{}     {:.0}% used", n.name, frac * 100.),
-            ink,
-            18,
+            rect(a + 12, 113, 28, 42),
+            label,
+            if active { accent } else { ink },
+            16,
             true,
         );
-        text(
-            dc,
-            rect(a + 17, 149, width - 45, 24),
-            &format!(
-                "{} of {}    ·    {} free",
-                bytes(used),
-                bytes(total),
-                bytes(free)
-            ),
-            muted,
-            15,
-            false,
-        );
-        let track = rect(a + 17, 182, width - 46, 8);
+        let track = rect(a + 43, 130, (width - 70).max(1), 8);
         fill(dc, track, line, 8);
+        let frac = *used;
         let tint = usage_color(frac);
-        let len = ((width - 46) as f64 * frac) as i32;
+        let len = ((track.right - track.left) as f64 * frac).round() as i32;
         if len > 0 {
             let saved = SaveDC(dc);
             BeginPath(dc);
@@ -607,7 +644,9 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
             );
             RestoreDC(dc, saved);
         }
-        hits.push((r, Jump::Root(n.id)));
+        if let Some(action) = action {
+            hits.push((r, action));
+        }
     }
     if b.depth > 0 {
         let mut left = 28;
@@ -623,14 +662,14 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         let skip = depth.saturating_sub(count);
         link(
             dc,
-            rect(left, 220, 95, 31),
+            rect(left, 168, 95, 31),
             "All drives",
             Jump::Level(0),
             hits,
         );
         left += 105;
         if skip > 0 {
-            link(dc, rect(left, 220, 54, 31), "…", Jump::Level(skip), hits);
+            link(dc, rect(left, 168, 54, 31), "…", Jump::Level(skip), hits);
             left += 62;
         }
         for i in skip + 1..=depth {
@@ -639,11 +678,11 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
                 .min(name.chars().count() as i32 * 9 + 40)
                 .max(32);
             if i == depth {
-                text(dc, rect(left, 220, limit - left, 31), name, ink, 17, true);
+                text(dc, rect(left, 168, limit - left, 31), name, ink, 17, true);
             } else {
                 link(
                     dc,
-                    rect(left, 220, width - 7, 31),
+                    rect(left, 168, width - 7, 31),
                     name,
                     Jump::Level(i),
                     hits,
@@ -652,15 +691,20 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
             }
         }
     } else {
-        text(dc, rect(28, 218, x - 380, 34), "All drives", ink, 18, true);
+        text(dc, rect(28, 166, x - 380, 34), "All drives", ink, 18, true);
     }
     text(
         dc,
-        rect(x - 374, 218, 162, 34),
+        rect(x - 374, 166, 162, 34),
         &if b.loading {
             "Updating folder…".into()
         } else {
-            format!("{}  ·  {} items", size(f.total), f.count)
+            format!(
+                "{}  ·  {} item{}",
+                size(f.total),
+                f.count,
+                if f.count == 1 { "" } else { "s" }
+            )
         },
         muted,
         14,
@@ -674,7 +718,7 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
     .into_iter()
     .enumerate()
     {
-        let r = rect(x - 206 + i as i32 * 61, 220, 56, 30);
+        let r = rect(x - 206 + i as i32 * 61, 168, 56, 30);
         let action = Jump::Layout(pane);
         let active = b.panes == pane;
         fill(
@@ -689,7 +733,7 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         );
         text(
             dc,
-            rect(r.left + 9, 220, 46, 30),
+            rect(r.left + 9, 168, 46, 30),
             title,
             if active { accent } else { muted },
             14,
@@ -702,7 +746,7 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         Panes::List => 28,
         Panes::Split => x - (x * 34 / 100).clamp(292, 410),
     };
-    let capacity = ((y - 380) / 36).clamp(1, 24) as usize;
+    let capacity = ((y - 328) / 36).clamp(1, 24) as usize;
     b.cap = capacity;
     let maxpage = f.children.len().saturating_sub(1) / capacity;
     b.page = b.page.min(maxpage);
@@ -710,7 +754,7 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
     let first = page * capacity;
     let paging = page > 0 || f.offset > 0 || page < maxpage || f.offset + 24 < f.count;
     if b.panes != Panes::List {
-        fill(dc, rect(28, 265, split - 40, y - 284), card, 6);
+        fill(dc, rect(28, 213, split - 40, y - 232), card, 6);
         let mut v = Vec::new();
         let mut blocks = f.children.clone();
         let remainder = f.total - blocks.iter().map(|n| n.bytes).sum::<i64>();
@@ -725,9 +769,9 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         blocks.retain(|n| n.bytes > 0);
         let area = rect(
             35,
-            272,
+            220,
             split - 54,
-            y - 298
+            y - 246
                 - if paging && b.panes == Panes::Chart {
                     42
                 } else {
@@ -741,7 +785,11 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
             1. - (1. - (start.elapsed().as_secs_f32() / 0.19).min(1.)).powi(3)
         });
         if !blocks.is_empty() && b.view != View::Map {
-            b.ring.draw(dc, area, f, &blocks, b.hover, b.depth > 0);
+            let hover = match b.hover {
+                Some(Jump::Tree(pos)) => b.tree.chart_index(pos, f).map(Jump::Child),
+                v => v,
+            };
+            b.ring.draw(dc, area, f, &blocks, hover, b.depth > 0);
         } else {
             tiles(&blocks, area, 0, &mut v);
         }
@@ -797,7 +845,7 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         if blocks.is_empty() {
             text(
                 dc,
-                rect(55, 301, split - 90, 38),
+                rect(55, 249, split - 90, 38),
                 "No indexed bytes in this folder",
                 muted,
                 17,
@@ -806,108 +854,9 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         }
     }
     if b.panes != Panes::Chart {
-        fill(dc, rect(split, 265, x - split - 28, y - 284), card, 6);
-        text(
-            dc,
-            rect(split + 16, 272, x - split - 146, 30),
-            "Breakdown",
-            ink,
-            16,
-            true,
-        );
-        text(dc, rect(x - 126, 272, 90, 30), "Size", muted, 14, true);
-        let mut row = |top: i32, action: Jump, n: &Node, label: &str, tint: u32, share: f64| {
-            let r = rect(split + 9, top, x - split - 46, 34);
-            let active = b.hover == Some(action);
-            let bg = if active { colors()[5] } else { card };
-            if active {
-                fill(dc, r, bg, 5);
-            }
-            let len = ((r.right - r.left - 4) as f64 * share.clamp(0., 1.)) as i32;
-            gradient(
-                dc,
-                rect(r.left + 1, top + 1, r.right - r.left - 3, 31),
-                ui::mix(bg, tint, if active { 0.32 } else { 0.14 }),
-                bg,
-                false,
-            );
-            if len > 0 {
-                gradient(
-                    dc,
-                    rect(r.left + 2, top + 31, len, 3),
-                    ui::mix(tint, bg, 0.45),
-                    tint,
-                    false,
-                );
-            }
-            fill(dc, rect(r.left + 8, top + 12, 8, 8), tint, 6);
-            text(
-                dc,
-                rect(r.left + 25, top, x - 156 - r.left, 31),
-                label,
-                ink,
-                15,
-                false,
-            );
-            text(
-                dc,
-                rect(x - 126, top, 88, 31),
-                &size(n.bytes),
-                if active { ink } else { muted },
-                14,
-                false,
-            );
-            hits.push((r, action));
-        };
-        for (i, n) in f.children.iter().enumerate().skip(first).take(capacity) {
-            let tint = if b.view == View::Map {
-                PALETTE[i % 10]
-            } else {
-                ring::color(i)
-            };
-            row(
-                307 + (i - first) as i32 * 36,
-                Jump::Child(i),
-                n,
-                &n.name,
-                tint,
-                n.bytes as f64 / f.total.max(1) as f64,
-            );
-        }
-        let below = 307 + f.children.len().saturating_sub(first).min(capacity) as i32 * 36 + 10;
-        let slots = ((y - if paging { 112 } else { 66 } - below) / 36).clamp(0, 8) as usize;
-        if slots > 0 && !f.layer.is_empty() && b.view != View::Map {
-            text(
-                dc,
-                rect(split + 16, below, x - split - 55, 30),
-                "Top folders",
-                ink,
-                15,
-                true,
-            );
-            for (i, (parent, n)) in f.layer.iter().take(slots).enumerate() {
-                let name = if b.depth == 0 {
-                    format!(
-                        "{}  {}",
-                        f.children[*parent].name.trim_end_matches('\\'),
-                        n.name
-                    )
-                } else {
-                    n.name.clone()
-                };
-                row(
-                    below + 34 + i as i32 * 36,
-                    Jump::Nested(i),
-                    n,
-                    &name,
-                    ring::branch(f, i),
-                    n.bytes as f64 / f.layer[0].1.bytes.max(1) as f64,
-                );
-            }
-        }
-    }
-    if paging {
-        let split = if b.panes == Panes::Chart { 28 } else { split };
+        tree::draw(dc, x, y, split, b);
+    } else if paging {
+        let split = 28;
         text(
             dc,
             rect(split + 15, y - 62, x - split - 156, 32),

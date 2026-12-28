@@ -1,13 +1,16 @@
 use super::*;
+use rusqlite::OptionalExtension;
 pub(super) fn init(c: &Connection) -> Result<()> {
-    c.execute_batch("BEGIN; CREATE TABLE totals(id INTEGER PRIMARY KEY,bytes INTEGER,disk INTEGER);
- INSERT INTO totals SELECT parent, sum(CASE WHEN kind=0 THEN size ELSE 0 END),sum(CASE WHEN kind=0 THEN max(0,allocated) ELSE 0 END) FROM items GROUP BY parent;
+    c.execute_batch("BEGIN; CREATE TABLE totals(id INTEGER PRIMARY KEY,bytes INTEGER,disk INTEGER,entries INTEGER,files INTEGER,folders INTEGER);
+ INSERT INTO totals SELECT parent, sum(CASE WHEN kind=0 THEN size ELSE 0 END),sum(CASE WHEN kind=0 THEN max(0,allocated) ELSE 0 END),count(*),count(*) filter(where kind=0),count(*) filter(where kind=1) FROM items GROUP BY parent;
  CREATE TABLE dirty(id INTEGER PRIMARY KEY);
  CREATE TRIGGER track_add AFTER INSERT ON items BEGIN INSERT OR IGNORE INTO dirty VALUES(new.parent);END;
  CREATE TRIGGER track_drop AFTER DELETE ON items BEGIN INSERT OR IGNORE INTO dirty VALUES(old.parent); DELETE FROM totals WHERE id=old.id;END;
  CREATE TRIGGER track_size AFTER UPDATE OF size,allocated ON items BEGIN INSERT OR IGNORE INTO dirty VALUES(new.parent);END;
  CREATE TEMP TABLE roll AS SELECT i.id,i.parent FROM dirs d JOIN items i ON i.id=d.id ORDER BY length(d.path) DESC;")?;
-    let mut put=c.prepare("UPDATE totals SET bytes=bytes+coalesce((SELECT bytes FROM totals WHERE id=?1),0),disk=disk+coalesce((SELECT disk FROM totals WHERE id=?1),0) WHERE id=?2")?;
+    let mut put=c.prepare("UPDATE totals SET bytes=bytes+coalesce((SELECT bytes FROM totals WHERE id=?1),0),disk=disk+coalesce((SELECT disk FROM totals WHERE id=?1),0),
+        files=files+coalesce((SELECT files FROM totals WHERE id=?1),0),
+        folders=folders+coalesce((SELECT folders FROM totals WHERE id=?1),0) WHERE id=?2")?;
     let mut q = c.prepare("SELECT id,parent FROM roll ORDER BY rowid")?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
@@ -27,8 +30,24 @@ pub(super) fn flush(c: &Connection) -> Result<()> {
     let ids = q
         .query_map([], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    if ids.is_empty() {
+        c.execute("DELETE FROM dirty", [])?;
+        return Ok(());
+    }
+    let counters = if c.column_exists(None, c"totals", c"entries")? {
+        ",count(*),coalesce(sum(CASE WHEN kind=0 THEN 1 ELSE coalesce(t.files,0) END),0),
+         coalesce(sum(CASE WHEN kind=1 THEN 1+coalesce(t.folders,0) ELSE 0 END),0)"
+    } else {
+        ""
+    };
+    let mut update = c.prepare_cached(&format!(
+        "INSERT OR REPLACE INTO totals SELECT ?1,
+        coalesce(sum(CASE WHEN kind=0 THEN size ELSE coalesce(t.bytes,0) END),0),
+        coalesce(sum(CASE WHEN kind=0 THEN max(0,i.allocated) ELSE coalesce(t.disk,0) END),0)
+        {counters} FROM items i LEFT JOIN totals t ON t.id=i.id WHERE i.parent=?1"
+    ))?;
     for id in ids {
-        c.prepare_cached("INSERT OR REPLACE INTO totals SELECT ?1,coalesce(sum(CASE WHEN kind=0 THEN size ELSE coalesce(t.bytes,0) END),0),coalesce(sum(CASE WHEN kind=0 THEN max(0,i.allocated) ELSE coalesce(t.disk,0) END),0) FROM items i LEFT JOIN totals t ON t.id=i.id WHERE i.parent=?1")?.execute([id])?;
+        update.execute([id])?;
     }
     c.execute("DELETE FROM dirty", [])?;
     Ok(())
@@ -115,6 +134,150 @@ pub fn load_layer(db: &Path, folder: &mut Folder, disk: bool) -> Result<()> {
         .sort_by_key(|(_, n)| std::cmp::Reverse(n.bytes));
     Ok(())
 }
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Order {
+    Name,
+    #[default]
+    Size,
+    Modified,
+}
+#[derive(Debug)]
+pub struct Detail {
+    pub node: Node,
+    pub modified: i64,
+    pub entries: u32,
+    pub files: u32,
+    pub folders: u32,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Block {
+    pub parent: Option<i64>,
+    pub start: usize,
+}
+pub const BLOCK: usize = 64;
+pub struct Rows {
+    pub key: Block,
+    pub path: String,
+    pub details: Vec<Detail>,
+    pub recursive: bool,
+}
+
+fn tree_sql(parent: Option<i64>, disk: bool, order: Order, descending: bool) -> String {
+    let metric = if disk { "disk" } else { "bytes" };
+    let size = if disk { "max(0,i.allocated)" } else { "i.size" };
+    let field = match order {
+        Order::Size => "n",
+        Order::Name => "name COLLATE NOCASE",
+        Order::Modified => "modified",
+    };
+    let direction = if descending { "DESC" } else { "ASC" };
+
+    let source = if parent.is_some() {
+        format!("SELECT i.id,i.name,i.kind,i.modified,CASE WHEN i.kind=0 THEN {size} ELSE coalesce(t.{metric},0) END AS n
+            FROM items i LEFT JOIN totals t ON t.id=i.id WHERE i.parent=?1")
+    } else {
+        format!(
+            "SELECT d.id,d.path AS name,1,0 AS modified,coalesce(t.{metric},0) AS n
+            FROM dirs d LEFT JOIN totals t ON t.id=d.id WHERE d.id<0 AND ?1 IS NULL"
+        )
+    };
+    format!("{source} ORDER BY {field} {direction},name,1")
+}
+
+// Reposition expanded branches by stable directory ID when the order changes.
+// Stream IDs off the UI thread instead of retaining all siblings.
+pub fn tree_positions(
+    db: &Path,
+    groups: Vec<(Option<i64>, Vec<i64>)>,
+    disk: bool,
+    order: Order,
+    descending: bool,
+) -> Result<std::collections::HashMap<i64, usize>> {
+    let c = reader(db)?;
+    let mut positions = std::collections::HashMap::new();
+    for (parent, ids) in groups {
+        let mut wanted: std::collections::HashSet<_> = ids.into_iter().collect();
+        let sql = tree_sql(parent, disk, order, descending);
+        let mut q = c.prepare_cached(&sql)?;
+        let mut rows = q.query([parent])?;
+        let mut index = 0;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if wanted.remove(&id) {
+                positions.insert(id, index);
+                if wanted.is_empty() {
+                    break;
+                }
+            }
+            index += 1;
+        }
+    }
+    Ok(positions)
+}
+
+// Only join the counters for the requested window. Older indexes still work
+// without a rebuild and report direct contents instead of recursive totals.
+pub fn tree_rows(
+    db: &Path,
+    keys: &[Block],
+    disk: bool,
+    order: Order,
+    descending: bool,
+) -> Result<Vec<Rows>> {
+    let mut c = reader(db)?;
+    let tx = c.transaction()?;
+    let recursive = tx.column_exists(None, c"totals", c"entries")?;
+    let counters = if recursive {
+        "select entries,files,folders from totals where id=?"
+    } else {
+        "select count(*),count(*) filter(where kind=0),count(*) filter(where kind=1) from items where parent=?"
+    };
+    let mut counts = tx.prepare(counters)?;
+    let mut result = Vec::new();
+    for &key in keys {
+        let path = if let Some(parent) = key.parent {
+            tx.query_row("SELECT path FROM dirs WHERE id=?", [parent], |r| r.get(0))?
+        } else {
+            String::new()
+        };
+        let source = tree_sql(key.parent, disk, order, descending);
+        let sql = format!("{source} LIMIT {BLOCK} OFFSET ?2");
+        let mut q = tx.prepare_cached(&sql)?;
+        let mut rows = q.query(params![key.parent, key.start as i64])?;
+        let mut details = Vec::new();
+        while let Some(r) = rows.next()? {
+            let node = Node {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                folder: r.get::<_, i64>(2)? == 1,
+                bytes: r.get(4)?,
+            };
+            let (entries, files, folders) = if node.folder {
+                counts
+                    .query_row([node.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()?
+                    .unwrap_or_default()
+            } else {
+                (0, 0, 0)
+            };
+            details.push(Detail {
+                node,
+                modified: r.get(3)?,
+                entries,
+                files,
+                folders,
+            });
+        }
+        result.push(Rows {
+            key,
+            path,
+            details,
+            recursive,
+        });
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,10 +298,52 @@ mod tests {
         assert_eq!(top.total, 1220);
         let id = top.children[0].id;
         assert_eq!(browse(&db, Some(id), 0)?.total, 1200);
+        let root_id = top.roots[0].id;
+        let pos = tree_positions(
+            &db,
+            vec![(Some(root_id), vec![id])],
+            false,
+            Order::Name,
+            false,
+        )?;
+        assert_eq!(pos[&id], 1);
+        let key = Block {
+            parent: Some(id),
+            start: 0,
+        };
+        let counts = || -> Result<(u32, u32, u32)> {
+            let rows = tree_rows(
+                &db,
+                &[Block {
+                    parent: None,
+                    start: 0,
+                }],
+                false,
+                Order::Size,
+                true,
+            )?;
+            let row = &rows[0].details[0];
+            Ok((row.entries, row.files, row.folders))
+        };
+        assert_eq!(counts()?, (2, 2, 2));
+        assert_eq!(
+            tree_rows(&db, &[key], true, Order::Name, false)?[0].details[0]
+                .node
+                .name,
+            "nested"
+        );
         let c = Connection::open(&db)?;
         c.execute("UPDATE items SET size=33 WHERE name='a.bin'", [])?;
         flush(&c)?;
         assert_eq!(browse(&db, None, 0)?.total, 53);
+        c.execute("DELETE FROM items WHERE name='a.bin'", [])?;
+        flush(&c)?;
+        assert_eq!(counts()?, (2, 1, 2));
+        c.execute_batch("ALTER TABLE totals DROP COLUMN entries; ALTER TABLE totals DROP COLUMN files; ALTER TABLE totals DROP COLUMN folders;")?;
+        assert_eq!(counts()?, (2, 1, 1));
+        c.execute("UPDATE items SET size=31 WHERE name='b.txt'", [])?;
+        flush(&c)?;
+        assert_eq!(browse(&db, None, 0)?.total, 31);
         Ok(())
     }
 }

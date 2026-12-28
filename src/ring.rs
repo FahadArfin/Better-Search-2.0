@@ -471,7 +471,7 @@ impl Ring {
         } else if up {
             "↑  Up one level".into()
         } else {
-            format!("{} drives", f.count)
+            format!("{} drive{}", f.count, if f.count == 1 { "" } else { "s" })
         };
         centered(dc, x, y + 29, width, &detail, accent, 14);
     }

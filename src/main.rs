@@ -164,6 +164,16 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             SetDCBrushColor(dc, ui::rgb(bg));
             GetStockObject(DC_BRUSH) as _
         }
+        WM_VSCROLL if TAB.get() == 51 && l != 0 && GetDlgCtrlID(l as HWND) == 57 => {
+            let mut info = SCROLLINFO {
+                cbSize: size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_TRACKPOS,
+                ..Default::default()
+            };
+            GetScrollInfo(l as HWND, SB_CTL, &mut info);
+            PostMessageW(h, ACTION, 57 + ((w & 65535) << 8), info.nTrackPos as isize);
+            0
+        }
         WM_VSCROLL if TAB.get() == 52 && l != 0 && GetDlgCtrlID(l as HWND) == 56 => {
             let mut info = SCROLLINFO {
                 cbSize: size_of::<SCROLLINFO>() as u32,
@@ -239,6 +249,8 @@ fn main() {
 enum Event {
     Downloading,
     Update(anyhow::Result<Option<update::Package>>),
+    Reorder(usize, Result<std::collections::HashMap<i64, usize>, String>),
+    Tree(usize, Result<Vec<storage::Rows>, String>),
     Storage(usize, Result<storage::Folder, String>),
     System(usize, monitor::Sample),
     Progress(Stats),
@@ -389,6 +401,8 @@ unsafe fn run() -> anyhow::Result<()> {
         w!("Search processes or PID") as _,
     );
     SendMessageW(process_search, EM_SETMARGINS, 3, 0x80008);
+    let tree_bar = child(57, w!("SCROLLBAR"), "", SBS_VERT as u32);
+    ShowWindow(tree_bar, SW_HIDE);
     let scrollbar = child(56, w!("SCROLLBAR"), "", SBS_VERT as u32);
     let edit = child(1, w!("EDIT"), "", WS_TABSTOP | ES_AUTOHSCROLL as u32);
     SendMessageW(edit, EM_SETMARGINS, 3, 0x80008);
@@ -513,7 +527,7 @@ unsafe fn run() -> anyhow::Result<()> {
             (&dark as *const i32).cast(),
             4,
         );
-        for ctl in [pane, list, scrollbar] {
+        for ctl in [pane, list, scrollbar, tree_bar] {
             SetWindowTheme(
                 ctl,
                 if dark != 0 {
@@ -609,6 +623,32 @@ unsafe fn run() -> anyhow::Result<()> {
     let mut drive_scope = String::new();
 
     ui::LIST.set(list);
+    let refresh_tree = || {
+        use dashboard::tree::{BAR_TOP, capacity};
+        let mut r = RECT::default();
+        GetClientRect(h, &mut r);
+        let cap = capacity(r.bottom);
+        let info = if TAB.get() == 51 {
+            STATE.with_borrow_mut(|b| b.tree_update(h, cap, &db, &send))
+        } else {
+            None
+        };
+        if let Some(info) = info {
+            SetScrollInfo(tree_bar, SB_CTL, &info, 1);
+            SetWindowPos(
+                tree_bar,
+                HWND_TOP,
+                r.right - 45,
+                BAR_TOP,
+                14,
+                cap as i32 * 26,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        } else {
+            ShowWindow(tree_bar, SW_HIDE);
+        }
+        InvalidateRect(h, nil(), 0);
+    };
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, nil(), 0, 0) > 0 {
         if overlay.handle(&msg, player.is_some()) {
@@ -724,6 +764,19 @@ unsafe fn run() -> anyhow::Result<()> {
                     continue;
                 }
             }
+            if msg.wParam & 255 == 57 && TAB.get() == 51 {
+                let mut rect = RECT::default();
+                GetClientRect(h, &mut rect);
+                STATE.with_borrow_mut(|b| {
+                    b.tree_scroll(
+                        (msg.wParam >> 8) as i32,
+                        msg.lParam as usize,
+                        dashboard::tree::capacity(rect.bottom),
+                    )
+                });
+                refresh_tree();
+                continue;
+            }
             if msg.wParam == 53 {
                 let pt = board_point(msg.lParam);
                 if TAB.get() == 51 && poll < Instant::now() + Duration::from_millis(900) {
@@ -749,7 +802,7 @@ unsafe fn run() -> anyhow::Result<()> {
                 if TAB.get() == 52 {
                     refresh_processes(h);
                 } else {
-                    InvalidateRect(h, nil(), 0);
+                    refresh_tree();
                 }
                 continue;
             }
@@ -881,6 +934,11 @@ unsafe fn run() -> anyhow::Result<()> {
                         label(float, title)
                     }
                     layout.apply();
+                    if TAB.get() == 51 {
+                        refresh_tree();
+                    } else {
+                        ShowWindow(tree_bar, SW_HIDE);
+                    }
                     if full {
                         SetWindowPos(
                             screen,
@@ -1576,6 +1634,14 @@ unsafe fn run() -> anyhow::Result<()> {
                         STATE.with_borrow_mut(|b| b.update(data));
                         refresh_processes(h);
                     }
+                    Event::Reorder(epoch, result) if TAB.get() == 51 => {
+                        STATE.with_borrow_mut(|b| b.reorder(epoch, result));
+                        refresh_tree();
+                    }
+                    Event::Tree(epoch, result) if TAB.get() == 51 => {
+                        STATE.with_borrow_mut(|b| b.tree_finish(epoch, result));
+                        refresh_tree();
+                    }
                     Event::Storage(epoch, result) if TAB.get() == 51 => {
                         STATE.with_borrow_mut(|b| {
                             if epoch == b.epoch {
@@ -1611,7 +1677,7 @@ unsafe fn run() -> anyhow::Result<()> {
                                 }
                             }
                         });
-                        InvalidateRect(h, nil(), 0);
+                        refresh_tree();
                     }
 
                     Event::Playback(seq, state) if seq == preview_seq && player.is_some() => {
@@ -1689,7 +1755,7 @@ unsafe fn run() -> anyhow::Result<()> {
                                 Ok(n) => {
                                     if n > 0 && TAB.get() == 51 {
                                         STATE.with_borrow_mut(|b| {
-                                            if !b.loading {
+                                            if !b.loading && !b.browsing_tree() {
                                                 b.load(db.clone(), send.clone())
                                             }
                                         });
@@ -1827,6 +1893,30 @@ unsafe fn run() -> anyhow::Result<()> {
         if msg.message == WM_SYSKEYDOWN && msg.hwnd == list && msg.wParam == VK_RETURN as usize {
             PostMessageW(h, ACTION, 47, 0);
             continue;
+        }
+        if TAB.get() == 51 && matches!(msg.message, WM_MOUSEWHEEL | WM_KEYDOWN) {
+            let mut r = RECT::default();
+            GetClientRect(h, &mut r);
+            let cap = dashboard::tree::capacity(r.bottom);
+            if msg.message == WM_MOUSEWHEEL {
+                STATE.with_borrow_mut(|b| b.tree_wheel((msg.wParam >> 16) as i16 as i32, cap));
+                refresh_tree();
+                continue;
+            }
+            let cmd = match msg.wParam as u16 {
+                VK_UP => Some(SB_LINEUP),
+                VK_DOWN => Some(SB_LINEDOWN),
+                VK_PRIOR => Some(SB_PAGEUP),
+                VK_NEXT => Some(SB_PAGEDOWN),
+                VK_HOME => Some(SB_TOP),
+                VK_END => Some(SB_BOTTOM),
+                _ => None,
+            };
+            if let Some(cmd) = cmd {
+                STATE.with_borrow_mut(|b| b.tree_scroll(cmd, 0, cap));
+                refresh_tree();
+                continue;
+            }
         }
         if TAB.get() == 52 {
             if msg.message == WM_MOUSEWHEEL {
