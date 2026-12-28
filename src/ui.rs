@@ -231,10 +231,7 @@ unsafe fn surface(dc: HDC, x: i32, y: i32) {
         fill(dc, rect(l - 1, 0, 1, y), line, 0);
         fill(dc, rect(16, 148, l - 32, 1), line, 0);
         text(dc, rect(22, 157, l - 26, 30), "DRIVES", muted, 14, true);
-        if dashboard::TAB.get() == 50 {
-            fill(dc, rect(16, 375, l - 32, 1), line, 0);
-            text(dc, rect(22, 383, 150, 30), "LIBRARY", muted, 14, true);
-        } else {
+        if dashboard::TAB.get() != 50 {
             text(
                 dc,
                 rect(18, y - 45, 162, 30),
@@ -425,7 +422,7 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
         return;
     }
 
-    let side = matches!(id,50..=52|54|60..=86|2|13..=15|17|9|19);
+    let side = matches!(id,50..=52|54|60..=86|2|13|9|19);
     let active = id == dashboard::TAB.get()
         || (id == DRIVE.get() && dashboard::TAB.get() != 52)
         || (id == 16 && PREVIEW.get());
@@ -476,10 +473,7 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
             50 => "\u{e721}",
             51 => "\u{eda2}",
             52 => "\u{e9d9}",
-            14 => "\u{e8b2}",
-            15 => "\u{e734}",
             13 => "\u{e713}",
-            17 => "\u{e8c8}",
             2 => "\u{e72c}",
             _ => "\u{eda2}",
         };

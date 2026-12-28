@@ -2,7 +2,7 @@
 
 A native Windows file finder written in Rust. Search a disk-backed index, monitor NTFS changes and inspect results without keeping millions of names in the application heap.
 
-[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.3/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.3)
+[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.4/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.4)
 
 ![Graphite desktop with a sample directory](preview.png)
 
@@ -35,7 +35,7 @@ The updater trusts this repository and GitHub over HTTPS. The checksum verifies 
 | Preview the selected file | F3 |
 | Save or remove a query | Ctrl+D |
 | Pin or unpin a path | Ctrl+B |
-| Open saved searches or favorites | Sidebar |
+| Open saved searches, favorites or duplicates | Settings |
 | Change palette, cache, exclusions or compression | Settings |
 
 The launcher needs an available system hotkey. Choose Graphite, Midnight or Sea glass. Previews display up to 8 KiB as UTF-8 text or hexadecimal data. They do not render document formats or execute files. **Duplicates** compares a selected nonempty file byte for byte against local same-size candidates across the live index in 32 KiB chunks. Comparison is opt-in, skips unavailable files and does not delete anything. Results reflect the state of files during comparison. Changing files or incomplete coverage can affect matches.

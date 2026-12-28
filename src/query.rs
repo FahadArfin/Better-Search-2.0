@@ -191,9 +191,11 @@ pub fn query(
         predicates.push("names MATCH ?".into());
         args.push(fts.join(" AND ").into());
         "names CROSS JOIN items i ON names.rowid=i.id CROSS JOIN dirs d ON i.parent=d.id"
-    } else if drive {
+    } else if drive && (order.is_empty() || predicates.len() != 1) {
         "dirs d CROSS JOIN items i ON i.parent=d.id"
     } else {
+        // For a sorted drive page, walk the sort index and stop once the page
+        // is full. Starting with directories requires sorting the whole drive.
         "items i CROSS JOIN dirs d ON i.parent=d.id"
     };
     if predicates.is_empty() {
@@ -247,6 +249,28 @@ mod tests {
 #[cfg(test)]
 mod regression {
     use super::*;
+    #[test]
+    fn sorted_drive_pages() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("files");
+        fs::create_dir(&root)?;
+        for i in 0..PAGE + 3 {
+            fs::write(root.join(format!("a{i:04}")), vec![0; i])?;
+        }
+        let drive = root.ancestors().last().unwrap().display().to_string();
+        let db = tmp.path().join("db");
+        build(&db, &[root], |_| true)?;
+        let name = format!("drive:{drive} sort:name");
+        let page = query(&db, &name, PAGE, None)?;
+        assert_eq!(page.len(), 3);
+        assert_eq!(page[0].bytes, PAGE as i64);
+        assert_eq!(
+            query(&db, &format!("drive:{drive} sort:size"), 0, None)?[0].bytes,
+            (PAGE + 2) as i64
+        );
+        assert!(query(&db, "drive:missing sort:name", 0, None)?.is_empty());
+        Ok(())
+    }
     #[test]
     fn code_and_sort() -> Result<()> {
         let tmp = tempfile::tempdir()?;

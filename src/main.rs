@@ -292,10 +292,7 @@ unsafe fn run() -> anyhow::Result<()> {
     let next = button(4, "Next");
     let reveal = button(6, "Show in folder");
     let tools = button(13, "Settings");
-    let saved = button(14, "Saved searches");
-    let fav = button(15, "Favorites");
     let preview_btn = button(16, "Preview  F3");
-    let dup = button(17, "Duplicates");
     let pane = child(
         18,
         w!("EDIT"),
@@ -475,6 +472,7 @@ unsafe fn run() -> anyhow::Result<()> {
     // Let initial searches read before a large journal replay takes the write lock.
     let mut poll = Instant::now() + Duration::from_secs(2);
     let mut pending = false;
+    let mut drive_changed = false;
     let mut last = Vec::new();
     ui::LIST.set(list);
     let mut msg = MSG::default();
@@ -655,16 +653,13 @@ unsafe fn run() -> anyhow::Result<()> {
                         (reveal, x - 330, y - 72, 136, 34),
                         (prev, x - 189, y - 72, 98, 34),
                         (next, x - 86, y - 72, 70, 34),
-                        (saved, 10, 412, 166, 32),
-                        (fav, 10, 445, 166, 32),
-                        (dup, 10, 478, 166, 32),
                         (scan, 10, y - 106, 166, 32),
                         (tools, 10, y - 40, 166, 32),
                     ] {
                         let visible = search
                             && (![pane, pane_title].contains(&ctrl) || inspecting)
                             && (ctrl != hint || HITS.with_borrow(|hits| hits.is_empty()))
-                            && (expanded || ![tools, saved, fav, scan, dup].contains(&ctrl));
+                            && (expanded || ![tools, scan].contains(&ctrl));
                         layout.place(ctrl, a, b, w, ht, visible);
                     }
                     let title = if expanded { "Compact" } else { "Expand" };
@@ -705,10 +700,17 @@ unsafe fn run() -> anyhow::Result<()> {
                         "Rebuild live index from NTFS (UAC)",
                         "",
                         "Shortcuts",
+                        "",
+                        "Saved searches",
+                        "Favorites",
+                        "Duplicates",
                     ]
                     .map(String::from);
                     let cmd = popup(h, tools, &items);
                     match cmd {
+                        18..=20 => {
+                            PostMessageW(h, ACTION, [14, 15, 17][cmd - 18], 0);
+                        }
                         16 => {
                             PostMessageW(h, ACTION, 9, 0);
                         }
@@ -786,12 +788,12 @@ unsafe fn run() -> anyhow::Result<()> {
                     }
                 }
                 14 | 15 | 30 => {
-                    let (key, anchor) = match msg.wParam {
-                        14 => ("saved", saved),
-                        15 => ("favorites", fav),
-                        _ => ("exclude", tools),
+                    let key = match msg.wParam {
+                        14 => "saved",
+                        15 => "favorites",
+                        _ => "exclude",
                     };
-                    let note = actions::library(h, anchor, &db, key, edit, list)
+                    let note = actions::library(h, tools, &db, key, edit, list)
                         .unwrap_or_else(|e| e.to_string());
                     if !note.is_empty() {
                         label(status, &note);
@@ -948,7 +950,10 @@ unsafe fn run() -> anyhow::Result<()> {
                     } else {
                         format!("drive:{}", &drives[i - 1].display().to_string()[..1])
                     };
+                    // A drive change starts a new scope, even after scrolling or previewing a row.
+                    drive_changed = true;
                     apply_filter(edit, "drive", &value);
+                    PostMessageW(h, WM_TIMER, 1, 0);
                 }
                 9 => {
                     MessageBoxW(
@@ -989,7 +994,11 @@ unsafe fn run() -> anyhow::Result<()> {
                     pending = true;
                     due = Some(
                         Instant::now()
-                            + Duration::from_millis(if msg.wParam == 1 { 45 } else { 0 }),
+                            + Duration::from_millis(if msg.wParam == 1 && !drive_changed {
+                                45
+                            } else {
+                                0
+                            }),
                     );
                     SetTimer(h, 2, 50, None);
                     EnableWindow(prev, 0);
@@ -1309,6 +1318,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     }
                     Event::Rows(id, res, time) if id == generation => {
                         pending = false;
+                        let reset_scroll = std::mem::take(&mut drive_changed);
                         if let Ok(found) = &res {
                             let same = HITS.with_borrow(|v| {
                                 found.len().min(PAGE) == v.len()
@@ -1319,7 +1329,8 @@ unsafe fn run() -> anyhow::Result<()> {
                                             && a.folder == b.folder
                                     })
                             });
-                            if duplicate.is_none()
+                            if !reset_scroll
+                                && duplicate.is_none()
                                 && same
                                 && !found.is_empty()
                                 && last == [offset, ACTIVE.get(), mode]
@@ -1340,7 +1351,11 @@ unsafe fn run() -> anyhow::Result<()> {
                             last = vec![offset, ACTIVE.get(), mode];
                         }
                         SendMessageW(list, WM_SETREDRAW, 0, 0);
-                        let selected = SendMessageW(list, LB_GETCURSEL, 0, 0);
+                        let selected = if reset_scroll {
+                            0
+                        } else {
+                            SendMessageW(list, LB_GETCURSEL, 0, 0)
+                        };
                         SendMessageW(list, LB_SETCOUNT, 0, 0);
                         HITS.with_borrow_mut(|v| v.clear());
                         match res {
@@ -1351,6 +1366,9 @@ unsafe fn run() -> anyhow::Result<()> {
                                 let n = found.len();
                                 HITS.set(found);
                                 SendMessageW(list, LB_SETCOUNT, n, 0);
+                                if n > 0 && reset_scroll {
+                                    SendMessageW(list, LB_SETTOPINDEX, 0, 0);
+                                }
                                 if n > 0 && (GetFocus() == list || inspecting) {
                                     SendMessageW(
                                         list,
@@ -1526,6 +1544,37 @@ unsafe fn run() -> anyhow::Result<()> {
                     continue;
                 }
                 _ => (),
+            }
+        }
+        if TAB.get() == 50 {
+            // Wheel input belongs to the pane under the pointer. Do not move
+            // keyboard focus or capture the mouse just to scroll a list.
+            if msg.message == WM_MOUSEWHEEL {
+                let pt = POINT {
+                    x: msg.lParam as i16 as i32,
+                    y: (msg.lParam >> 16) as i16 as i32,
+                };
+                let hovered = WindowFromPoint(pt);
+                if hovered == list || hovered == pane {
+                    SendMessageW(hovered, WM_MOUSEWHEEL, msg.wParam, msg.lParam);
+                    continue;
+                }
+            }
+            // A new press outside the list must not be swallowed by leftover
+            // list capture. Keep drag moves and button-up on their original target.
+            if msg.message == WM_LBUTTONDOWN && msg.hwnd == list && GetCapture() == list {
+                let mut point = msg.pt;
+                ScreenToClient(h, &mut point);
+                let ctl = ChildWindowFromPointEx(h, point, CWP_SKIPDISABLED | CWP_SKIPINVISIBLE);
+                if !ctl.is_null() && ctl != h && ctl != list {
+                    SendMessageW(list, WM_CANCELMODE, 0, 0);
+                    if GetCapture() == list {
+                        ReleaseCapture();
+                    }
+                    MapWindowPoints(h, ctl, &mut point, 1);
+                    msg.hwnd = ctl;
+                    msg.lParam = ((point.y as isize) << 16) | point.x as u16 as isize;
+                }
             }
         }
         if IsDialogMessageW(h, &msg) == 0 {
