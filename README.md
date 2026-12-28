@@ -1,70 +1,99 @@
 # Better Search 2.0
 
-Native Windows filename search in Rust. The search index lives on disk. The desktop app loads a page of 200 results and follows NTFS changes while open.
+A native Windows file finder written in Rust. Search a disk-backed index, monitor NTFS changes and inspect results without keeping millions of names in the application heap.
 
-[Download the Windows x64 preview](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.2.0) · [Desktop executable](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.2.0/better-search.exe)
+[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.3.0/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.3.0)
 
-![Better Search showing a sample library](preview.png)
+![Graphite desktop with a sample directory](preview.png)
 
-## Getting started
+## First run
 
-1. Launch **better-search.exe** as a normal user. This portable preview is unsigned. Version 0.2 uses a new database and leaves v0.1 snapshots alone.
-2. Choose **Index fixed drives** and check the drive list. Existing v0.2 indexes stay searchable during a rebuild. Leave enough space for both copies and temporary sorting files.
-3. Type part of a filename or use the sidebar. Combine filters with a name as shown below. Double-click a result to select it in Explorer.
-4. Check the status above the results. Live updates use a five-second polling interval and replay available journal records at startup. Rebuild if Windows has dropped older records or the app reports a journal gap. Drives without a readable journal require manual refresh.
+Launch **better-search.exe** as a normal user. The portable preview is unsigned. Select **Index drives** to review the drive letters and build the live index. Existing v0.2 indexes work without conversion. A rebuild uses temporary disk space and keeps the previous snapshot available until replacement.
 
-| Search | Results |
+The app polls supported NTFS journals about every five seconds while open and replays available records at startup. Rebuild after a journal gap or changes to exclusions. Drives without readable journals require a manual refresh. Selection, scrolling, sorting and later pages can defer visible refresh. Repeat a query to refresh the view.
+
+## Controls
+
+| Action | Control |
+| --- | --- |
+| Switch between the main window and an always-on-top launcher | Ctrl+Alt+Space while running, or Compact |
+| Focus search / clear input | Ctrl+F / Esc |
+| Select a result / reveal in Explorer | Down / Enter or double-click |
+| Copy a selected path | Ctrl+C |
+| Preview the selected file | F3 |
+| Save or remove a query | Ctrl+D |
+| Pin or unpin a path | Ctrl+B |
+| Open saved searches or favorites | Sidebar |
+| Change palette, cache, exclusions or compression | Tools / config |
+
+The launcher needs an available system hotkey. Choose Graphite, Light or Terminal. Previews display up to 8 KiB as UTF-8 text or hexadecimal data. They do not render document formats or execute files. **Duplicates** compares a selected nonempty file byte for byte against local same-size candidates across the live index in 32 KiB chunks. Comparison is opt-in, skips unavailable files and does not delete anything. Results reflect the state of files during comparison. Changing files or incomplete coverage can affect matches.
+
+## Search examples
+
+| Query | Results |
 | --- | --- |
 | report ext:pdf,docx | Reports in either format |
-| drive:E type:video min:1gb | Large videos on E |
-| path:downloads days:7 sort:new | Recently modified downloads, newest first |
-| type:folder project | Folders containing project in their name |
+| drive:E type:video min:1gb | Large videos |
+| path:downloads days:7 sort:new | Recently modified downloads |
+| type:folder project | Folder names containing project |
 | type:code sort:size | Source files, largest first |
+| ~workspcae | Substrings within one typo of workspcae |
+| mft:kernel32.dll | Literal lookup in the optional MFT snapshot |
 
-Filters are separated by spaces. Additional examples include max:500kb and sort:name. Size units use powers of 1024. File categories include file, folder, image, document, audio, video, archive and code. Press Ctrl+F to focus search, Esc to clear the input, Down to select a result, Ctrl+C to copy its path and Enter to reveal it.
+Regular filters are separated by spaces. Other options include max:500kb and sort:name. Size units use powers of 1024. Categories include file, folder, image, document, audio, video, archive and code. Fuzzy search accepts 3–255 characters and allows one substitution, insertion, deletion or adjacent transposition. Six or more characters use trigram candidates. Shorter fuzzy terms may scan the entire database.
 
-### Command line
+## Optional MFT snapshot
 
-Download **bs.exe** to index selected folders or run diagnostics. Each index command replaces the entire snapshot. Use non-overlapping roots.
+**Tools / config → Rebuild MFT snapshot (UAC)** runs a separate elevated process. Windows requires elevated volume access for [FSCTL_ENUM_USN_DATA](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_enum_usn_data). Use only with fixed NTFS drives you administer. The job reads file references and names and writes a local snapshot. The regular desktop stays unelevated.
+
+**Privacy:** The snapshot can expose protected filenames to the user who owns the database. It uses volume-wide enumeration and refuses to build with exclusions configured. Adding an exclusion later does not purge an existing snapshot. Delete mft.sqlite to remove it. The mft: prefix searches this independent snapshot by name only. Live updates, date, size, sorting and category filters belong to the normal index. Hard links, permissions, filesystem changes and record coverage can produce different counts. Rebuild the snapshot to refresh it.
+
+## Optional CLI
 
 ~~~powershell
 .\bs.exe index "$HOME\Documents" "$HOME\Downloads"
 .\bs.exe status
 .\bs.exe sync
 .\bs.exe find "project report ext:pdf"
+.\bs.exe find "~workspcae"
+.\bs.exe duplicates "C:\Data\example.zip"
+.\bs.exe cache 1
+.\bs.exe compress on
+.\bs.exe exclude "C:\Data\Cache"
 .\bs.exe bench
 ~~~
 
-Both programs share the unencrypted file at %LOCALAPPDATA%\BetterSearch\index-v2.sqlite. Its speed depends on the drive hosting Local AppData. The index contains names, directories, metadata and change checkpoints. No file contents are indexed or sent to a server. To clear the index, close both tools and delete that database. Version 0.1 used files.sqlite.
+Each index command replaces the live index. Use non-overlapping roots. The exclude command toggles an absolute directory and requires rebuilding for full effect. Close the desktop before changing compression with the CLI. The GUI compression preference applies at the next rebuild. In an elevated terminal, **bs.exe mft C:\ E:\** creates a snapshot for those drives.
 
-## Implementation and tradeoffs
+## Storage and memory
 
-- [Windows directory metadata](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_both_dir_info) arrives in batches. The scanner stores directory paths once and maps NTFS references to directories. It works under the current user's permissions. No raw MFT access or privileged service is required.
-- NTFS change records identify affected parent directories. The app compares those directories against the index, including additions, removals and moves. Very large folders and moved trees can temporarily increase memory and update time. The app may show stale results during updates or after a permissions change. Live refresh avoids moving the list under an active selection, a scrolled or later page, or an explicit sort. Repeat a search to refresh that view.
-- [SQLite FTS5 trigrams](https://sqlite.org/fts5.html#the_trigram_tokenizer) accelerate substring matches of three or more characters. Shorter terms scan names with ASCII case folding. Extension and sort indexes cost extra disk space. Broad compound filters, very short rare terms, path-only searches and deep pages can be slower.
-- [Page cache targets](https://sqlite.org/pragma.html#pragma_cache_size) are 2 MiB per reader, 4 MiB for updates and 8 MiB during builds. Memory mapping is off. Windows can cache disk pages independently. None of these settings caps total memory.
-- The scanner skips inaccessible entries, invalid Unicode paths and link-like directory reparse points. One skip may represent an entire subtree. Scope excludes unmounted partitions and the app's own index directory. Search results are a snapshot of accessible entries.
+- Both executables use %LOCALAPPDATA%\BetterSearch. Names, paths, metadata, favorites and saved queries are stored locally without encryption. Close both programs before clearing index-v2.sqlite or mft.sqlite. Version 0.1 used files.sqlite.
+- [Batched directory metadata](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_both_dir_info) lets the normal scanner store parent paths once. It skips inaccessible entries, invalid Unicode names, link-like reparse subtrees and its own database folder. A skipped directory can represent many files.
+- [SQLite FTS5](https://sqlite.org/fts5.html#the_trigram_tokenizer) accelerates literal substring queries from three characters. Shorter literal terms scan names with ASCII case folding. Path-only queries, compound sorts and deep pages can be slower.
+- The [SQLite cache target](https://sqlite.org/pragma.html#pragma_cache_size) defaults to 1 MiB per reader. Live updates use twice the setting and builds use four times it. GUI options range from 1–8 MiB and the CLI accepts 1–32 MiB. Windows file caching, large changed directories, temporary buffers and native controls are additional memory. These settings do not cap total process RAM.
+- NTFS compression is attempted by default for regular rebuilds. Unsupported volumes retain an uncompressed database. A page holds 200 results. No service continues after exit.
 
-## Measurements
+## Measurements on one Windows PC
 
-One Windows x64 PC, two mounted NTFS fixed drives, Rust 1.101.0 release builds. The full scan ran during development. The secondary indexes were added separately to the same data before testing the release candidate. New builds create them automatically.
+Rust 1.101.0 release builds, two mounted NTFS fixed drives. Both scans overlapped during development. The optional snapshot and the live index are separate.
 
 | Measurement | Observed |
 | --- | ---: |
-| Initial file and folder entries | 7,294,395 |
-| Skips | 1,894 |
-| Base scan time | 391.4 s |
-| Sampled peak indexer working set | 27.6 MiB |
-| Final database with secondary indexes | 2.28 GiB |
-| Desktop working set at rest | 15.5 MiB |
-| Desktop peak working set during final test | 32.3 MiB |
-| Desktop input to result status, 16 queries | 60–77 ms |
+| Regular scan / skips | 7,295,028 entries / 1,894 skips |
+| Scan including sort indexes and compression | 406.9 s |
+| Sampled peak indexer working set | 22.3 MiB |
+| Initial compressed allocation / logical size | 937 MiB / 2.28 GiB |
+| Optional MFT snapshot | 7,219,627 records, about 116 s, 1.31 GiB |
+| Desktop working set after startup sync | 16.1 MiB |
+| Highest desktop peak across two search runs | 33.5 MiB |
+| CLI warm median range across 16 queries | 0.91–9.30 ms |
+| Desktop input to updated status across two 19-query runs | 60–371 ms |
 
-The CLI benchmark times a first page, then 20 more runs per query with a new SQLite connection each time. Median warm times ranged from 0.58 to 8.91 ms across 16 queries. Median times included 4.00 ms for kernel32, 4.15 ms for report ext:pdf, 0.79 ms for type:code and 0.91 ms for sort:new. The desktop test used the same terms with alternating control queries, timed from setting the search box to seeing the updated result label. This includes the typing delay and excludes final screen painting. OS caches were not flushed. These results are specific to one machine and workload.
+The CLI benchmark opens a fresh SQLite connection per query, records a first page and then measures 20 repetitions. Windows caches were not flushed. The desktop test included the typing delay and alternated control queries with normal, fuzzy and MFT searches. It measured the result label update, excluding final screen painting. Most timings fell below 100 ms. A 371 ms outlier occurred during a run with live updates. Separate tests found a cross-drive duplicate and observed new files, rename and deletion in about 5–7 seconds. These are observations on one workload.
 
-## Build
+## Build on Windows
 
-Install rustup with Windows MSVC and Visual Studio C++ Build Tools. The repository pins Rust 1.101.0 and bundles SQLite.
+Install rustup with MSVC and Visual Studio C++ Build Tools. Rust 1.101.0 is pinned and SQLite is bundled.
 
 ~~~powershell
 cargo fmt --check
