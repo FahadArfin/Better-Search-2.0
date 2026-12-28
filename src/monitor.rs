@@ -17,6 +17,8 @@ pub struct Sample {
 }
 pub struct Process {
     pub pid: u32,
+    pub created: u64,
+    pub gpu: Option<f64>,
     pub name: String,
     pub bytes: u64,
     pub cpu: Option<f64>,
@@ -151,10 +153,18 @@ impl Monitor {
                     }
                 }
             }
+            let mut process_gpu = HashMap::<u32, f64>::new();
             if !self.query.is_null() && PdhCollectQueryData(self.query) == 0 {
                 let mut engines = HashMap::<String, f64>::new();
                 counters(self.gpu, |name, v| {
-                    if let Some((_, engine)) = name.split_once("_luid_") {
+                    if let Some((prefix, engine)) = name.split_once("_luid_") {
+                        if let Some(pid) = prefix
+                            .strip_prefix("pid_")
+                            .and_then(|v| v.parse::<u32>().ok())
+                        {
+                            let peak = process_gpu.entry(pid).or_default();
+                            *peak = peak.max(v.clamp(0., 100.));
+                        }
                         *engines.entry(engine.into()).or_default() += v;
                     }
                 });
@@ -215,6 +225,8 @@ impl Monitor {
                         }
                         s.processes.push(Process {
                             pid,
+                            created: ticks(creation),
+                            gpu: process_gpu.get(&pid).copied(),
                             name: utf(&entry.szExeFile),
                             bytes: pm.WorkingSetSize as u64,
                             cpu,

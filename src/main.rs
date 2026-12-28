@@ -44,10 +44,26 @@ unsafe fn input(h: HWND) -> String {
     let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
     String::from_utf16_lossy(&buf[..n as usize])
 }
+fn board_point(l: LPARAM) -> POINT {
+    POINT {
+        x: l as i16 as i32 - ui::left(),
+        y: (l >> 16) as i16 as i32 + 48,
+    }
+}
 const ACTION: u32 = WM_APP + 1;
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
+        WM_MOUSEMOVE if TAB.get() != 50 => {
+            let (changed, hand) = STATE.with_borrow_mut(|b| b.hover(board_point(l)));
+            if hand {
+                SetCursor(LoadCursorW(nil(), IDC_HAND));
+            }
+            if changed {
+                InvalidateRect(h, nil(), 0);
+            }
+            0
+        }
         WM_LBUTTONUP if TAB.get() != 50 => {
             PostMessageW(h, ACTION, 53, l);
             0
@@ -450,7 +466,8 @@ unsafe fn run() -> anyhow::Result<()> {
     let mut offset: usize = 0;
     let mut due = Some(Instant::now());
     let mut syncing = false;
-    let mut poll = Instant::now();
+    // Let initial searches read before a large journal replay takes the write lock.
+    let mut poll = Instant::now() + Duration::from_secs(2);
     let mut pending = false;
     let mut last = Vec::new();
     ui::LIST.set(list);
@@ -461,6 +478,20 @@ unsafe fn run() -> anyhow::Result<()> {
                 let id = msg.wParam;
                 if TAB.get() != id {
                     TAB.set(id);
+                    if id == 50 {
+                        let q = input(edit).to_ascii_lowercase();
+                        let drive = q.split_whitespace().find_map(|t| t.strip_prefix("drive:"));
+                        ui::DRIVE.set(
+                            60 + drives
+                                .iter()
+                                .position(|p| {
+                                    drive.is_some_and(|d| {
+                                        d.eq_ignore_ascii_case(&p.display().to_string()[..1])
+                                    })
+                                })
+                                .map_or(0, |i| (i + 1).min(4)),
+                        );
+                    }
                     let ticket = watch.fetch_add(1, Ordering::Relaxed) + 1;
                     STATE.with_borrow_mut(|b| {
                         b.reset();
@@ -491,10 +522,7 @@ unsafe fn run() -> anyhow::Result<()> {
                 continue;
             }
             if msg.wParam == 53 {
-                let pt = POINT {
-                    x: (msg.lParam & 65535) as i32 - ui::left(),
-                    y: ((msg.lParam >> 16) & 65535) as i32 + 48,
-                };
+                let pt = board_point(msg.lParam);
                 if let Some(path) = STATE.with_borrow_mut(|b| b.hit(&db, &send, pt))
                     && let Err(e) = actions::reveal(&path)
                 {
@@ -849,6 +877,18 @@ unsafe fn run() -> anyhow::Result<()> {
                         }
                         i = cmd + 3;
                     }
+                    if TAB.get() == 51 {
+                        STATE.with_borrow_mut(|b| {
+                            b.drive(
+                                i.checked_sub(1)
+                                    .and_then(|v| drives.get(v))
+                                    .map(|p| p.as_path()),
+                                db.clone(),
+                                send.clone(),
+                            )
+                        });
+                        continue;
+                    }
                     if TAB.get() != 50 {
                         PostMessageW(h, ACTION, 50, 0);
                     }
@@ -1054,6 +1094,16 @@ unsafe fn run() -> anyhow::Result<()> {
                             if epoch == b.epoch {
                                 match result {
                                     Ok(folder) => {
+                                        ui::DRIVE.set(60);
+                                        if let Some(i) = drives.iter().position(|p| {
+                                            std::path::Path::new(&folder.path).starts_with(p)
+                                        }) {
+                                            ui::DRIVE.set(60 + (i + 1).min(4));
+                                        }
+                                        for n in &roots {
+                                            InvalidateRect(*n, nil(), 0);
+                                        }
+                                        b.hover(POINT { x: -1, y: -1 });
                                         b.folder = folder;
                                         b.error.clear();
                                     }

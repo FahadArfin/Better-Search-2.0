@@ -6,13 +6,14 @@ thread_local! {
  pub static TAB:Cell<usize>=const{Cell::new(50)};
  pub static STATE:RefCell<Board>=RefCell::new(Board::default());
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Jump {
     Root(i64),
     Child(usize),
     Up,
     More(bool),
-    Sort(bool),
+    Sort(usize),
+    Inspect(u32, u64),
     Refresh,
     Mode,
 }
@@ -27,11 +28,20 @@ pub struct Board {
     logical: bool,
     targets: Vec<(RECT, Jump)>,
     trail: Vec<(Option<i64>, usize)>,
-    cpu: bool,
+    metric: usize,
+    focus: Option<(u32, u64)>,
+    hover: Option<Jump>,
     page: usize,
 }
 impl Board {
     pub fn reset(&mut self) {
+        self.targets.clear();
+        self.hover = None;
+        self.focus = None;
+        self.samples.clear();
+        self.system = monitor::Sample::default();
+        self.folder = Folder::default();
+        self.error.clear();
         self.trail.clear();
         self.page = 0;
     }
@@ -41,7 +51,15 @@ impl Board {
         let epoch = self.epoch;
         let disk = !self.logical;
         thread::spawn(move || {
-            let result = storage::browse_mode(&db, id, offset, disk).map_err(|e| e.to_string());
+            let result = storage::browse_mode(&db, id, if id.is_none() { 0 } else { offset }, disk)
+                .map(|folder| {
+                    if id.is_none() {
+                        overview(folder, offset)
+                    } else {
+                        folder
+                    }
+                })
+                .map_err(|e| e.to_string());
             let _ = tx.send(Event::Storage(epoch, result));
         });
     }
@@ -57,12 +75,43 @@ impl Board {
     }
     fn sort(&mut self) {
         self.system.processes.sort_by(|a, b| {
-            if self.cpu {
-                b.cpu.unwrap_or(0.).total_cmp(&a.cpu.unwrap_or(0.))
-            } else {
-                b.bytes.cmp(&a.bytes)
+            match self.metric {
+                1 => b.cpu.unwrap_or(0.).total_cmp(&a.cpu.unwrap_or(0.)),
+                3 => b.gpu.unwrap_or(0.).total_cmp(&a.gpu.unwrap_or(0.)),
+                _ => b.bytes.cmp(&a.bytes),
             }
+            .then_with(|| a.pid.cmp(&b.pid))
         });
+    }
+    fn target(&self, pt: POINT) -> Option<Jump> {
+        self.targets
+            .iter()
+            .rev()
+            .find(|(r, _)| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom)
+            .map(|v| v.1)
+    }
+    pub fn hover(&mut self, pt: POINT) -> (bool, bool) {
+        let next = self.target(pt);
+        let changed = self.hover != next;
+        self.hover = next;
+        (changed, next.is_some())
+    }
+    pub fn drive(&mut self, path: Option<&std::path::Path>, db: PathBuf, tx: mpsc::Sender<Event>) {
+        let mut trail = vec![(None, 0)];
+        if let Some(p) = path {
+            let Some(n) = self
+                .folder
+                .roots
+                .iter()
+                .find(|r| std::path::Path::new(&r.name) == p)
+            else {
+                return;
+            };
+            trail.push((Some(n.id), 0));
+        }
+        self.trail = trail;
+        self.page = 0;
+        self.load(db, tx);
     }
     pub fn hit(
         &mut self,
@@ -70,15 +119,11 @@ impl Board {
         tx: &mpsc::Sender<Event>,
         pt: POINT,
     ) -> Option<String> {
-        let j = self
-            .targets
-            .iter()
-            .rev()
-            .find(|(r, _)| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom)?
-            .1;
+        let j = self.target(pt)?;
+        self.hover = None;
         match j {
             Jump::Root(id) => {
-                self.trail = vec![(Some(id), 0)];
+                self.trail = vec![(None, 0), (Some(id), 0)];
             }
             Jump::Up => {
                 if self.trail.len() > 1 {
@@ -95,8 +140,13 @@ impl Board {
                 }
                 self.trail.push((Some(n.id), 0));
             }
-            Jump::Sort(cpu) => {
-                self.cpu = cpu;
+            Jump::Inspect(pid, start) => {
+                let key = Some((pid, start));
+                self.focus = if self.focus == key { None } else { key };
+                return None;
+            }
+            Jump::Sort(metric) => {
+                self.metric = metric;
                 self.page = 0;
                 self.sort();
                 return None;
@@ -145,6 +195,16 @@ impl Board {
         None
     }
 }
+fn overview(mut folder: Folder, offset: usize) -> Folder {
+    folder.path = "All drives".into();
+    folder.total = folder.roots.iter().map(|n| n.bytes).sum();
+    folder.count = folder.roots.len();
+    folder.offset = offset;
+    folder.children.clone_from(&folder.roots);
+    folder.children.sort_by_key(|n| std::cmp::Reverse(n.bytes));
+    folder.children = folder.children.into_iter().skip(offset).take(24).collect();
+    folder
+}
 const PALETTE: [u32; 10] = [
     0x2959a8, 0x127d82, 0x6751ab, 0x9a465d, 0x95601e, 0x347259, 0x426e9d, 0x88539b, 0x376789,
     0x586580,
@@ -154,7 +214,7 @@ fn bytes(n: u64) -> String {
 }
 unsafe fn link(dc: HDC, r: RECT, t: &str, cmd: Jump, hits: &mut Vec<(RECT, Jump)>) {
     let c = colors();
-    fill(dc, r, c[5], 12);
+    fill(dc, r, c[5], 5);
     text(
         dc,
         rect(r.left + 12, r.top, r.right - r.left - 17, r.bottom - r.top),
@@ -242,8 +302,8 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         let used = total.saturating_sub(free);
         let frac = used as f64 / total.max(1) as f64;
         let active = f.path.starts_with(&n.name);
-        fill(dc, r, if active { accent } else { line }, 22);
-        fill(dc, rect(a + 2, 115, width - 16, 90), card, 19);
+        fill(dc, r, if active { accent } else { line }, 7);
+        fill(dc, rect(a + 2, 115, width - 16, 90), card, 6);
         text(
             dc,
             rect(a + 17, 120, width - 45, 31),
@@ -294,9 +354,9 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         16,
         true,
     );
-    let split = x * 58 / 100;
-    fill(dc, rect(28, 265, split - 40, y - 310), card, 20);
-    fill(dc, rect(split, 265, x - split - 28, y - 310), card, 20);
+    let split = x * 51 / 100;
+    fill(dc, rect(28, 265, split - 40, y - 310), card, 6);
+    fill(dc, rect(split, 265, x - split - 28, y - 310), card, 6);
     let mut v = Vec::new();
     let mut blocks = f.children.clone();
     let remainder = f.total - blocks.iter().map(|n| n.bytes).sum::<i64>();
@@ -322,7 +382,7 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
             dc,
             rect(r.left, r.top, w, h),
             j.map(|v| PALETTE[v % 10]).unwrap_or(0x576479),
-            12,
+            4,
         );
         if w > 48 && h > 26 {
             text(
@@ -337,7 +397,11 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
                 text(
                     dc,
                     rect(r.left + 9, r.top + 27, w - 15, 22),
-                    &size(n.bytes),
+                    &format!(
+                        "{}    {:.1}%",
+                        size(n.bytes),
+                        100. * n.bytes as f64 / f.total.max(1) as f64
+                    ),
                     0xffffff,
                     14,
                     false,
@@ -346,6 +410,13 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         }
         if let Some(j) = j {
             hits.push((r, Jump::Child(j)));
+            if b.hover == Some(Jump::Child(j)) {
+                FrameRect(dc, &rect(r.left, r.top, w, h), GetStockObject(WHITE_BRUSH));
+            }
+        } else if f.offset + 24 < f.count {
+            hits.push((r, Jump::More(true)));
+        } else if f.offset > 0 {
+            hits.push((r, Jump::More(false)));
         }
     }
     if blocks.is_empty() {
@@ -362,22 +433,43 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
     b.cap = capacity;
     let maxpage = f.children.len().saturating_sub(1) / capacity;
     let page = b.page.min(maxpage);
+    b.page = page;
     let first = page * capacity;
     text(
         dc,
-        rect(split + 17, 271, 250, 32),
+        rect(split + 17, 271, x - split - 218, 32),
         "Folders and files",
         ink,
         17,
         true,
     );
+    text(dc, rect(x - 191, 271, 59, 32), "Share", muted, 14, true);
     text(dc, rect(x - 138, 271, 95, 32), "Size", muted, 14, true);
     for (j, n) in f.children.iter().enumerate().skip(first).take(capacity) {
         let top = 307 + (j - first) as i32 * 32;
+        let share = n.bytes as f64 / f.total.max(1) as f64;
+        if b.hover == Some(Jump::Child(j)) {
+            fill(dc, rect(split + 8, top, x - split - 45, 31), colors()[5], 3);
+        }
+        let span = x - split - 245;
+        fill(
+            dc,
+            rect(split + 37, top + 29, (span as f64 * share) as i32, 2),
+            PALETTE[j % 10],
+            0,
+        );
+        text(
+            dc,
+            rect(x - 191, top, 58, 30),
+            &format!("{:.1}%", share * 100.),
+            muted,
+            14,
+            false,
+        );
         fill(dc, rect(split + 18, top + 10, 10, 10), PALETTE[j % 10], 5);
         text(
             dc,
-            rect(split + 37, top, x - split - 185, 30),
+            rect(split + 37, top, x - split - 233, 30),
             &format!("{}{}", n.name, if n.folder { "  ›" } else { "" }),
             ink,
             15,
@@ -395,7 +487,7 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
     }
     text(
         dc,
-        rect(split + 17, y - 90, x - split - 233, 35),
+        rect(split + 17, y - 90, x - split - 240, 35),
         &format!(
             "{}–{} of {}",
             (f.offset + first + 1).min(f.count),
@@ -427,7 +519,11 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
     text(
         dc,
         rect(30, y - 41, x - 60, 36),
-        if b.logical {
+        if let Some(Jump::Child(i)) = b.hover
+            && let Some(n) = f.children.get(i)
+        {
+            &n.name
+        } else if b.logical {
             "Logical file lengths, counted per path. Select a folder to explore or a file to reveal in Explorer."
         } else {
             "Estimated file allocation. Drive usage also includes filesystem overhead. Select a folder to explore or a file to reveal."
@@ -494,7 +590,27 @@ unsafe fn system(dc: HDC, x: i32, y: i32, b: &mut Board) {
     .enumerate()
     {
         let a = 28 + i as i32 * width;
-        fill(dc, rect(a, 114, width - 12, 164), card, 22);
+        let tile = rect(a, 114, width - 12, 164);
+        let metric = [1, 2, 3][i];
+        hits.push((tile, Jump::Sort(metric)));
+        fill(
+            dc,
+            tile,
+            if b.hover == Some(Jump::Sort(metric)) {
+                colors()[5]
+            } else {
+                card
+            },
+            6,
+        );
+        if b.metric == metric || (b.metric == 0 && metric == 2) {
+            fill(
+                dc,
+                rect(a + 2, 114, width - 16, 3),
+                [accent, 0x31b6ad, 0xab89ec][i],
+                0,
+            );
+        }
         text(
             dc,
             rect(a + 17, 123, width - 44, 26),
@@ -540,35 +656,47 @@ unsafe fn system(dc: HDC, x: i32, y: i32, b: &mut Board) {
         14,
         false,
     );
-    fill(dc, rect(28, 322, x - 56, y - 345), card, 20);
-    let cap = ((y - 433) / 31).max(1) as usize;
+    fill(dc, rect(28, 322, x - 56, y - 345), card, 6);
+    let cap = ((y - 478) / 32).max(1) as usize;
     b.page = b.page.min(s.processes.len().saturating_sub(1) / cap);
-    text(dc, rect(49, 330, 230, 32), "Processes", ink, 19, true);
-    text(dc, rect(x - 518, 331, 80, 32), "PID", muted, 15, true);
-    for (a, t, cpu) in [(x - 394, "CPU", true), (x - 248, "Working set", false)] {
+    let metric = if b.metric == 0 { 2 } else { b.metric };
+    let start = b.page * cap;
+    let maximum = s.processes.first().map_or(1, |p| p.bytes).max(1);
+    text(dc, rect(46, 330, x - 580, 32), "Processes", ink, 18, true);
+    text(dc, rect(x - 527, 330, 78, 32), "PID", muted, 14, true);
+    for (a, w, label, id) in [
+        (x - 447, 100, "CPU", 1),
+        (x - 337, 100, "GPU", 3),
+        (x - 227, 180, "Memory", 2),
+    ] {
         link(
             dc,
-            rect(a, 331, if cpu { 126 } else { 195 }, 30),
-            &format!("{} {}", t, if cpu == b.cpu { "↓" } else { "" }),
-            Jump::Sort(cpu),
+            rect(a, 330, w, 31),
+            &format!("{} {}", label, if id == metric { "↓" } else { "" }),
+            Jump::Sort(id),
             hits,
         );
     }
-    let start = b.page * cap;
     for (i, p) in s.processes.iter().skip(start).take(cap).enumerate() {
-        let y = 368 + i as i32 * 31;
-        text(dc, rect(49, y, x - 590, 30), &p.name, ink, 15, false);
+        let top = 368 + i as i32 * 32;
+        let row = rect(37, top, x - 74, 31);
+        let cmd = Jump::Inspect(p.pid, p.created);
+        hits.push((row, cmd));
+        if b.hover == Some(cmd) || b.focus == Some((p.pid, p.created)) {
+            fill(dc, row, colors()[5], 3);
+        }
+        text(dc, rect(46, top, x - 581, 31), &p.name, ink, 15, false);
         text(
             dc,
-            rect(x - 518, y, 100, 30),
+            rect(x - 527, top, 78, 31),
             &p.pid.to_string(),
             muted,
-            15,
+            14,
             false,
         );
         text(
             dc,
-            rect(x - 382, y, 110, 30),
+            rect(x - 435, top, 85, 31),
             &percent(p.cpu),
             ink,
             15,
@@ -576,25 +704,55 @@ unsafe fn system(dc: HDC, x: i32, y: i32, b: &mut Board) {
         );
         text(
             dc,
-            rect(x - 236, y, 104, 30),
+            rect(x - 325, top, 85, 31),
+            &percent(p.gpu),
+            ink,
+            15,
+            false,
+        );
+        text(
+            dc,
+            rect(x - 215, top, 97, 31),
             &bytes(p.bytes),
             ink,
             15,
             true,
         );
-        let w = (p.bytes as f64
-            / s.processes
-                .iter()
-                .map(|p| p.bytes)
-                .max()
-                .unwrap_or(1)
-                .max(1) as f64
-            * 80.) as i32;
-        fill(dc, rect(x - 131, y + 11, 80, 7), line, 6);
-        if w > 0 {
-            fill(dc, rect(x - 131, y + 11, w, 7), accent, 6);
+        let ratio = match metric {
+            1 => p.cpu.unwrap_or_default() / 100.,
+            3 => p.gpu.unwrap_or_default() / 100.,
+            _ => p.bytes as f64 / maximum as f64,
+        };
+        fill(dc, rect(x - 122, top + 12, 72, 7), line, 2);
+        if ratio > 0. {
+            fill(
+                dc,
+                rect(x - 122, top + 12, ((ratio * 72.) as i32).max(1), 7),
+                [accent, 0x31b6ad, 0xab89ec][metric - 1],
+                2,
+            );
         }
     }
+    let detail = match b.focus {
+        None => "Select a chart to sort or click a process to follow its live usage.".into(),
+        Some(key) => s
+            .processes
+            .iter()
+            .find(|p| (p.pid, p.created) == key)
+            .map(|p| {
+                format!(
+                    "{}    ·    PID {}      CPU  {}      GPU  {}      Working set  {}",
+                    p.name,
+                    p.pid,
+                    percent(p.cpu),
+                    percent(p.gpu),
+                    bytes(p.bytes)
+                )
+            })
+            .unwrap_or_else(|| "Process ended or no longer readable.".into()),
+    };
+    fill(dc, rect(38, y - 107, x - 76, 36), colors()[5], 4);
+    text(dc, rect(49, y - 107, x - 100, 36), &detail, ink, 15, true);
     text(
         dc,
         rect(49, y - 62, 260, 32),
@@ -636,4 +794,57 @@ pub unsafe fn paint(dc: HDC, x: i32, y: i32) {
             system(dc, x, y, b)
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn drive_map_preserves_id_and_area() {
+        let roots = [(-1, 30), (-2, 70)].map(|(id, bytes)| Node {
+            id,
+            bytes,
+            name: id.to_string(),
+            folder: true,
+        });
+        let f = overview(
+            Folder {
+                roots: roots.to_vec(),
+                ..Default::default()
+            },
+            0,
+        );
+        assert_eq!(f.total, 100);
+        assert_eq!(f.children[0].id, -2);
+        let mut out = Vec::new();
+        tiles(&f.children, rect(0, 0, 200, 100), 0, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0.right, 140);
+        assert_eq!(out[1].0.left, 140);
+    }
+    #[test]
+    fn process_ranking_tracks_identity() {
+        let mut b = Board::default();
+        for (pid, bytes, cpu, gpu) in [(1, 20, 3., 1.), (2, 10, 10., 0.), (3, 2, 1., 70.)] {
+            b.system.processes.push(monitor::Process {
+                pid,
+                created: 1,
+                name: String::new(),
+                bytes,
+                cpu: Some(cpu),
+                gpu: Some(gpu),
+            });
+        }
+        for (metric, pid) in [(1, 2), (2, 1), (3, 3)] {
+            b.metric = metric;
+            b.sort();
+            assert_eq!(b.system.processes[0].pid, pid);
+        }
+        let (tx, _) = mpsc::channel();
+        b.targets.push((rect(0, 0, 30, 30), Jump::Inspect(3, 1)));
+        for expected in [Some((3, 1)), None] {
+            b.hit(std::path::Path::new("."), &tx, POINT { x: 1, y: 2 });
+            assert_eq!(b.focus, expected);
+        }
+    }
 }
