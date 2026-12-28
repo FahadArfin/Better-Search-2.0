@@ -1,0 +1,99 @@
+use super::*;
+pub(super) fn init(c: &Connection) -> Result<()> {
+    c.execute_batch("BEGIN; CREATE TABLE totals(id INTEGER PRIMARY KEY,bytes INTEGER);
+ INSERT INTO totals SELECT parent, sum(CASE WHEN kind=0 THEN size ELSE 0 END) FROM items GROUP BY parent;
+ CREATE TABLE dirty(id INTEGER PRIMARY KEY);
+ CREATE TRIGGER track_add AFTER INSERT ON items BEGIN INSERT OR IGNORE INTO dirty VALUES(new.parent);END;
+ CREATE TRIGGER track_drop AFTER DELETE ON items BEGIN INSERT OR IGNORE INTO dirty VALUES(old.parent); DELETE FROM totals WHERE id=old.id;END;
+ CREATE TRIGGER track_size AFTER UPDATE OF size ON items BEGIN INSERT OR IGNORE INTO dirty VALUES(new.parent);END;
+ CREATE TEMP TABLE roll AS SELECT i.id,i.parent FROM dirs d JOIN items i ON i.id=d.id ORDER BY length(d.path) DESC;")?;
+    let mut put=c.prepare("UPDATE totals SET bytes=bytes+coalesce((SELECT bytes FROM totals WHERE id=?1),0) WHERE id=?2")?;
+    let mut q = c.prepare("SELECT id,parent FROM roll ORDER BY rowid")?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        put.execute([r.get::<_, i64>(0)?, r.get::<_, i64>(1)?])?;
+    }
+    drop(rows);
+    drop(q);
+    drop(put);
+    c.execute_batch("DROP TABLE roll;COMMIT")?;
+    Ok(())
+}
+pub(super) fn flush(c: &Connection) -> Result<()> {
+    if !c.table_exists(None, "dirty")? {
+        return Ok(());
+    }
+    let mut q=c.prepare("WITH RECURSIVE changed(id) AS (SELECT id FROM dirty UNION SELECT i.parent FROM changed x JOIN items i ON i.id=x.id) SELECT d.id FROM changed x JOIN dirs d ON x.id=d.id ORDER BY length(d.path) DESC")?;
+    let ids = q
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        c.prepare_cached("INSERT OR REPLACE INTO totals SELECT ?1,coalesce(sum(CASE WHEN kind=0 THEN size ELSE coalesce(t.bytes,0) END),0) FROM items i LEFT JOIN totals t ON t.id=i.id WHERE i.parent=?1")?.execute([id])?;
+    }
+    c.execute("DELETE FROM dirty", [])?;
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub id: i64,
+    pub name: String,
+    pub folder: bool,
+    pub bytes: i64,
+}
+#[derive(Default)]
+pub struct Folder {
+    pub roots: Vec<Node>,
+    pub path: String,
+    pub total: i64,
+    pub children: Vec<Node>,
+    pub count: usize,
+    pub offset: usize,
+}
+pub fn browse(db: &Path, id: Option<i64>, offset: usize) -> Result<Folder> {
+    let c = reader(db)?;
+    ensure!(
+        c.table_exists(None, "totals")?,
+        "Rebuild the index to enable Storage."
+    );
+    let roots=c.prepare("SELECT d.id,d.path,coalesce(t.bytes,0) FROM dirs d LEFT JOIN totals t ON t.id=d.id WHERE d.id<0 ORDER BY d.id DESC")?.query_map([],|r|Ok(Node{id:r.get(0)?,name:r.get(1)?,folder:true,bytes:r.get(2)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let chosen = id
+        .or_else(|| roots.first().map(|r| r.id))
+        .ok_or_else(|| anyhow::anyhow!("No indexed roots"))?;
+    let (path,total)=c.query_row("SELECT d.path,coalesce(t.bytes,0) FROM dirs d LEFT JOIN totals t ON t.id=d.id WHERE d.id=?",[chosen],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let count = c.query_row("SELECT count(*) FROM items WHERE parent=?", [chosen], |r| {
+        r.get::<_, i64>(0)
+    })? as usize;
+    let children=c.prepare("SELECT i.id,i.name,i.kind,CASE WHEN i.kind=0 THEN i.size ELSE coalesce(t.bytes,0) END AS n FROM items i LEFT JOIN totals t ON i.id=t.id WHERE i.parent=? ORDER BY n DESC,i.name LIMIT 24 OFFSET ?")?.query_map(params![chosen,offset as i64],|r|Ok(Node{id:r.get(0)?,name:r.get(1)?,folder:r.get::<_,i64>(2)?==1,bytes:r.get(3)?}))?.collect::<rusqlite::Result<_>>()?;
+    Ok(Folder {
+        roots,
+        path,
+        total,
+        children,
+        count,
+        offset,
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn drill_and_update() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("demo");
+        let db = tmp.path().join("db");
+        fs::create_dir_all(root.join("src/nested"))?;
+        fs::write(root.join("src/nested/a.bin"), [1; 1200])?;
+        fs::write(root.join("b.txt"), [1; 20])?;
+        build(&db, std::slice::from_ref(&root), |_| true)?;
+        let top = browse(&db, None, 0)?;
+        assert_eq!(top.total, 1220);
+        let id = top.children[0].id;
+        assert_eq!(browse(&db, Some(id), 0)?.total, 1200);
+        let c = Connection::open(&db)?;
+        c.execute("UPDATE items SET size=33 WHERE name='a.bin'", [])?;
+        flush(&c)?;
+        assert_eq!(browse(&db, None, 0)?.total, 53);
+        Ok(())
+    }
+}

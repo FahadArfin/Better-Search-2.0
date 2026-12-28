@@ -33,7 +33,14 @@ impl Scan<'_> {
     fn refresh(&mut self, parent: i64, path: &Path, drive: &str, frn: i64) -> Result<()> {
         let file = match ntfs::open(path, 129) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(());
+            }
             Err(e) => return Err(e.into()),
         };
         if ntfs::info(&file)? != frn {
@@ -164,6 +171,7 @@ pub fn sync(db: &Path) -> Result<usize> {
                     params![next, drive],
                 )?;
             }
+            storage::flush(&tx)?;
             tx.commit()?;
             cursor = next;
         }

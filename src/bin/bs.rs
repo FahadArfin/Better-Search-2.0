@@ -1,6 +1,20 @@
 use anyhow::{Result, bail};
 use better_search::*;
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("mft") {
+        let start = std::time::Instant::now();
+        let res = run();
+        let message = match &res {
+            Ok(()) => format!("complete {:?}", start.elapsed()),
+            Err(e) => format!("{e:?}"),
+        };
+        let _ = std::fs::write(database()?.with_file_name("last-build.log"), message);
+        res
+    } else {
+        run()
+    }
+}
+fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let db = database()?;
     let start = std::time::Instant::now();

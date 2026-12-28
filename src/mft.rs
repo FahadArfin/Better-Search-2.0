@@ -1,65 +1,124 @@
 use super::*;
 use std::{io, os::windows::io::AsRawHandle};
-use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_ENUM_USN_DATA};
+use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::*};
 
-fn records(mut b: &[u8], mut emit: impl FnMut(i64, i64, bool, String) -> Result<()>) -> Result<()> {
-    while !b.is_empty() {
-        ensure!(b.len() >= 60, "Incomplete MFT record");
-        let n = u32::from_le_bytes(b[..4].try_into()?) as usize;
-        ensure!(
-            n >= 60 && n <= b.len() && b[4..6] == [2, 0],
-            "Unsupported MFT record"
-        );
-        let frn = i64::from_le_bytes(b[8..16].try_into()?);
-        let parent = i64::from_le_bytes(b[16..24].try_into()?);
-        let dir = b[52] & 16 != 0;
-        let len = u16::from_le_bytes(b[56..58].try_into()?) as usize;
-        let start = u16::from_le_bytes(b[58..60].try_into()?) as usize;
-        ensure!(
-            start >= 60 && start + len <= n && len.is_multiple_of(2),
-            "Invalid MFT name"
-        );
-        let units = b[start..start + len]
+// File-layout records contain relative byte offsets. Validate before every
+// read, including variable-length names and the linked stream list.
+fn num<const N: usize>(b: &[u8], pos: usize) -> Result<[u8; N]> {
+    Ok(b.get(pos..pos + N)
+        .ok_or_else(|| anyhow::anyhow!("Truncated file layout"))?
+        .try_into()?)
+}
+fn u(b: &[u8], pos: usize) -> Result<usize> {
+    Ok(u32::from_le_bytes(num(b, pos)?) as usize)
+}
+fn big(b: &[u8], pos: usize) -> Result<i64> {
+    Ok(i64::from_le_bytes(num(b, pos)?))
+}
+fn string(b: &[u8], p: usize, len: usize) -> Result<String> {
+    ensure!(
+        len.is_multiple_of(2) && p + len <= b.len(),
+        "Invalid UTF16 field"
+    );
+    Ok(String::from_utf16(
+        &b[p..p + len]
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|v| u16::from_le_bytes([v[0], v[1]]))
-            .collect::<Vec<_>>();
-        if let Ok(name) = String::from_utf16(&units)
-            && !name.is_empty()
-            && frn != parent
-        {
-            emit(frn, parent, dir, name)?;
+            .map(|v| u16::from_le_bytes(*v))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_default())
+}
+fn records(
+    b: &[u8],
+    mut emit: impl FnMut(i64, i64, &str, i64, i64, i64) -> Result<()>,
+) -> Result<()> {
+    let mut p = u(b, 4)?;
+    for i in 0..u(b, 0)? {
+        let frn = big(b, p + 16)?;
+        let folder = u(b, p + 12)? & 16 != 0;
+        let info = u(b, p + 32)?;
+        let when = if info == 0 {
+            0
+        } else {
+            big(b, p + info + 16)? / 10_000_000 - 11644473600
+        };
+        let mut size = 0;
+        let mut off = u(b, p + 28)?;
+        while off != 0 {
+            let s = p + off;
+            if u(b, s + 36)? == 128 {
+                let stream = string(b, s + 48, u(b, s + 44)?)?;
+                if stream.is_empty() || stream == "::$DATA" || stream == "$DATA" {
+                    size = big(b, s + 24)?.max(0);
+                    break;
+                }
+            }
+            let step = u(b, s + 4)?;
+            if step == 0 {
+                break;
+            }
+            off += step;
         }
-        b = &b[n..];
+        let mut off = u(b, p + 24)?;
+        while off != 0 {
+            let n = p + off;
+            let flags = u(b, n + 4)?;
+            if flags & 2 == 0 || flags & 1 != 0 {
+                let parent = big(b, n + 8)?;
+                let name = string(b, n + 24, u(b, n + 16)?)?;
+                if frn != parent
+                    && !name.is_empty()
+                    && !name.contains(['\\', '/', char::from(0)])
+                    && name != "."
+                    && name != ".."
+                {
+                    emit(frn, parent, &name, folder as i64, size, when)?;
+                }
+            }
+            let step = u(b, n)?;
+            if step == 0 {
+                break;
+            }
+            off += step;
+        }
+        let step = u(b, p + 4)?;
+        ensure!(step != 0 || i + 1 == u(b, 0)?, "Incomplete file chain");
+        p += step;
     }
     Ok(())
 }
-fn enumerate(root: &Path, c: &Connection) -> Result<i64> {
-    let drive = root.to_string_lossy().to_uppercase();
+
+pub(super) fn load(scan: &mut Scan<'_>, root: &Path, root_id: i64, drive: &str) -> Result<()> {
     ensure!(
-        drive.len() == 3 && drive.ends_with(":\\") && drive.as_bytes()[0].is_ascii_alphabetic(),
-        "Specify drive roots only"
+        root == Path::new(drive) && drive.len() == 3,
+        "Provide a fixed NTFS drive root"
     );
-    let volume = fs::File::open(format!(r"\\.\{}", &drive[..2])).map_err(|e| {
-        anyhow::anyhow!("Opening {drive} for MFT enumeration requires Windows elevation: {e}")
-    })?;
-    let root_id = ntfs::info(&ntfs::open(root, 128)?)?;
-    c.execute(
-        "INSERT INTO tree VALUES(?,?,?,?)",
-        params![drive, root_id, root_id, ""],
-    )?;
+    let vol = fs::File::open(format!(r"\\.\{}", &drive[..2]))
+        .map_err(|e| anyhow::anyhow!("Opening {drive} needs Windows elevation: {e}"))?;
+    let frn = ntfs::info(&ntfs::open(root, 128)?)?;
+    let c = scan.c;
+    c.execute_batch("CREATE TEMP TABLE stage(id INTEGER PRIMARY KEY,frn INTEGER,parent INTEGER,name TEXT,kind INTEGER,size INTEGER,modified INTEGER);")?;
+    let base: i64 = c.query_row("SELECT coalesce(max(id),0) FROM items", [], |r| r.get(0))?;
+    let mut id = base;
+    let mut req = QUERY_FILE_LAYOUT_INPUT {
+        Flags: QUERY_FILE_LAYOUT_RESTART
+            | QUERY_FILE_LAYOUT_INCLUDE_NAMES
+            | QUERY_FILE_LAYOUT_INCLUDE_STREAMS
+            | QUERY_FILE_LAYOUT_INCLUDE_STREAMS_WITH_NO_CLUSTERS_ALLOCATED
+            | QUERY_FILE_LAYOUT_INCLUDE_EXTRA_INFO,
+        ..Default::default()
+    };
     let mut buf = vec![0u8; 1024 * 1024];
-    let mut req = [0u64, 0, i64::MAX as u64];
     let mut n = 0;
-    let mut count = 0i64;
     loop {
         if unsafe {
             DeviceIoControl(
-                volume.as_raw_handle(),
-                FSCTL_ENUM_USN_DATA,
-                req.as_ptr().cast(),
-                24,
+                vol.as_raw_handle(),
+                FSCTL_QUERY_FILE_LAYOUT,
+                (&req as *const QUERY_FILE_LAYOUT_INPUT).cast(),
+                std::mem::size_of_val(&req) as u32,
                 buf.as_mut_ptr().cast(),
                 buf.len() as u32,
                 &mut n,
@@ -73,117 +132,109 @@ fn enumerate(root: &Path, c: &Connection) -> Result<i64> {
             }
             return Err(e.into());
         }
-        ensure!(n >= 8, "Invalid MFT response");
-        let next = u64::from_le_bytes(buf[..8].try_into()?);
-        ensure!(next > req[0], "MFT enumeration stalled");
-        req[0] = next;
-        records(&buf[8..n as usize], |id, parent, folder, name| {
-            if id == root_id {
+        req.Flags &= !QUERY_FILE_LAYOUT_RESTART;
+        ensure!(n >= 16 && u(&buf, 0)? > 0, "Empty layout block");
+        let mut stmt = c.prepare_cached("INSERT INTO stage VALUES(?,?,?,?,?,?,?)")?;
+        records(&buf[..n as usize], |f, parent, name, k, size, modified| {
+            if f == frn {
                 return Ok(());
             }
-            if folder {
-                c.prepare_cached("INSERT OR REPLACE INTO tree VALUES(?,?,?,?)")?
-                    .execute(params![drive, id, parent, name])?;
-            }
-            c.prepare_cached("INSERT INTO names(name,drive,parent,folder) VALUES(?,?,?,?)")?
-                .execute(params![name, drive, parent, folder])?;
-            count += 1;
-            if count % 8192 == 0 {
-                c.execute_batch("COMMIT;BEGIN;")?;
-            }
+            id += 1;
+            stmt.execute(params![id, f, parent, name, k, size, modified])?;
             Ok(())
         })?;
     }
-    ensure!(count > 0, "No MFT records");
-    Ok(count)
+    ensure!(id > base, "No MFT entries");
+    resolve(scan, root_id, drive, frn)?;
+    Ok(())
 }
-pub fn build_mft(db: &Path, roots: &[PathBuf]) -> Result<i64> {
-    ensure!(!roots.is_empty(), "Provide drive roots");
+
+fn resolve(scan: &mut Scan<'_>, root_id: i64, drive: &str, frn: i64) -> Result<()> {
+    let c = scan.c;
+    c.execute_batch("CREATE INDEX temp.edges ON stage(parent) WHERE kind=1; CREATE TEMP TABLE omit(path TEXT PRIMARY KEY COLLATE NOCASE);")?;
+    for v in scan.skip.iter().map(Path::new).chain([scan.db]) {
+        c.execute("INSERT OR IGNORE INTO omit VALUES(?)", [prefix(v)])?;
+    }
+    c.execute(
+        "WITH RECURSIVE tree(id,frn,path) AS (
+ SELECT ?1,?2,?3 UNION ALL
+ SELECT s.id,s.frn,t.path||s.name||'\\' FROM tree t JOIN stage s ON s.parent=t.frn AND s.kind=1
+ WHERE length(t.path)<32768 AND NOT EXISTS(SELECT 1 FROM omit WHERE path=t.path||s.name||'\\'))
+ INSERT INTO dirs(id,drive,frn,path) SELECT id,?3,frn,path FROM tree",
+        params![root_id, frn, drive],
+    )?;
+    let mut last: i64 = c.query_row("SELECT min(id)-1 FROM stage", [], |r| r.get(0))?;
+    loop {
+        let stop: Option<i64> = c.query_row(
+            "SELECT max(id) FROM (SELECT id FROM stage WHERE id>? ORDER BY id LIMIT 8192)",
+            [last],
+            |r| r.get(0),
+        )?;
+        let Some(stop) = stop else { break };
+        let n=c.execute("INSERT INTO items(id,parent,name,kind,size,modified)
+ SELECT s.id,d.id,s.name,s.kind,s.size,s.modified FROM stage s CROSS JOIN dirs d ON d.frn=s.parent AND d.drive=?1
+ WHERE s.id>?2 AND s.id<=?3 AND (s.kind=0 OR EXISTS(SELECT 1 FROM dirs WHERE id=s.id))",params![drive,last,stop])?;
+        c.execute(
+            "INSERT INTO names(rowid,name) SELECT id,name FROM items WHERE id>? AND id<=?",
+            params![last, stop],
+        )?;
+        scan.stats.entries += n as i64;
+        ensure!((scan.progress)(scan.stats), "Cancelled");
+        c.execute_batch("COMMIT;BEGIN;")?;
+        last = stop;
+    }
+    let (total, files, nonempty, dated): (i64, i64, i64, i64) = c.query_row(
+        "SELECT count(*),sum(kind=0),sum(size>0),sum(modified>0) FROM stage",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
     ensure!(
-        lines(db, "exclude").is_empty(),
-        "MFT mode is volume-wide. Use regular indexing with exclusions."
+        files < 100 || (nonempty > 0 && dated > 0),
+        "MFT metadata unavailable on {drive}: {nonempty} nonempty, {dated} dated"
     );
-    let dest = db.with_file_name("mft.sqlite");
-    let _guard = lock(&dest)?;
-    let temp = tempfile::NamedTempFile::new_in(db.parent().unwrap())?.into_temp_path();
-    let c = Connection::open(&temp)?;
-    tune(&c, db, 4)?;
-    c.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;
- CREATE TABLE tree(drive TEXT,id INTEGER,parent INTEGER,name TEXT,PRIMARY KEY(drive,id)) WITHOUT ROWID;
- CREATE VIRTUAL TABLE names USING fts5(name,drive UNINDEXED,parent UNINDEXED,folder UNINDEXED,tokenize='trigram',columnsize=0);BEGIN;")?;
-    let mut count = 0;
-    for root in roots {
-        count += enumerate(root, &c)?;
-    }
-    c.execute_batch("COMMIT")?;
-    drop(c);
-    fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
-    temp.persist(dest)?;
-    Ok(count)
+    let indexed: i64 = c.query_row(
+        "SELECT count(*) FROM items WHERE id>=(SELECT min(id) FROM stage)",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(indexed > 0, "No resolved MFT paths");
+    scan.stats.skipped += total - indexed;
+    c.execute_batch("DROP TABLE stage;DROP TABLE omit;")?;
+    Ok(())
 }
-pub(super) fn find(db: &Path, text: &str, offset: usize) -> Result<Vec<Hit>> {
-    let c = reader(&db.with_file_name("mft.sqlite"))
-        .map_err(|_| anyhow::anyhow!("Create an elevated MFT snapshot with bs mft first"))?;
-    let (cond, key) = if text.chars().count() >= 3 {
-        (
-            "names MATCH ?",
-            format!("\"{}\"", text.replace('"', "\"\"")),
-        )
-    } else {
-        ("instr(lower(name),lower(?))>0", text.to_owned())
-    };
-    let mut q = c.prepare(&format!(
-        "SELECT name,drive,parent,folder FROM names WHERE {cond} LIMIT ? OFFSET ?"
-    ))?;
-    let mut paths=c.prepare("WITH RECURSIVE p(id,parent,path,depth) AS (SELECT id,parent,name,1 FROM tree WHERE drive=?1 AND id=?2 UNION ALL SELECT t.id,t.parent,t.name||'\\'||p.path,p.depth+1 FROM p JOIN tree t ON t.drive=?1 AND t.id=p.parent WHERE p.parent!=p.id AND depth<1024) SELECT path FROM p WHERE id=parent")?;
-    let mut rows = q.query(params![key, (PAGE + 1) as i64, offset as i64])?;
-    let mut hits = Vec::new();
-    while let Some(row) = rows.next()? {
-        let drive: String = row.get(1)?;
-        let name: String = row.get(0)?;
-        let parent: i64 = row.get(2)?;
-        let folder: bool = row.get(3)?;
-        let dir = paths
-            .query_row(params![drive, parent], |r| r.get::<_, String>(0))
-            .unwrap_or_else(|_| "<unresolved>".into());
-        let path = if dir.is_empty() {
-            format!("{drive}{name}")
-        } else {
-            format!("{}{}\\{}", drive, dir.trim_start_matches('\\'), name)
-        };
-        hits.push(Hit {
-            path,
-            folder,
-            bytes: -1,
-            modified: 0,
-        });
-    }
-    Ok(hits)
+
+pub fn build_mft(db: &Path, roots: &[PathBuf]) -> Result<i64> {
+    Ok(build_inner(db, roots, |_| true, true)?.entries)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn record_bounds() -> Result<()> {
-        let mut b = [0u8; 64];
-        b[0] = 64;
-        b[4] = 2;
-        b[8] = 4;
-        b[16] = 3;
-        b[52] = 16;
-        b[56] = 4;
-        b[58] = 60;
-        b[60] = 65;
-        b[62] = 66;
-        let mut seen = false;
-        records(&b, |f, p, d, s| {
-            assert_eq!((f, p, d, s), (4, 3, true, "AB".into()));
-            seen = true;
+    fn layout_metadata_and_truncation() -> Result<()> {
+        let mut b = [0u8; 200];
+        b[0] = 1;
+        b[4] = 16;
+        b[32] = 7;
+        b[40] = 40;
+        b[44] = 80;
+        b[48] = 136;
+        b[64] = 5;
+        b[72] = 6;
+        b[80] = 65;
+        b[82] = 66;
+        b[84] = 67;
+        b[132] = 128;
+        b[120] = 42;
+        b[168..176].copy_from_slice(&116444736010000000i64.to_le_bytes());
+        let mut count = 0;
+        records(&b, |id, p, name, k, size, date| {
+            count += 1;
+            assert_eq!((id, p, name, k, size, date), (7, 5, "ABC", 0, 42, 1));
             Ok(())
         })?;
-        assert!(seen);
-        b[56] = 20;
-        assert!(records(&b, |_, _, _, _| Ok(())).is_err());
+        assert_eq!(count, 1);
+        assert!(records(&b[..80], |_, _, _, _, _, _| Ok(())).is_err());
         Ok(())
     }
 }

@@ -1,4 +1,5 @@
 mod inspect;
+pub mod storage;
 pub use inspect::{duplicates, preview};
 mod live;
 mod mft;
@@ -109,10 +110,14 @@ impl Scan<'_> {
         Ok(())
     }
 }
-pub fn build(
+pub fn build(db: &Path, roots: &[PathBuf], progress: impl FnMut(Stats) -> bool) -> Result<Stats> {
+    build_inner(db, roots, progress, false)
+}
+fn build_inner(
     db: &Path,
     roots: &[PathBuf],
     mut progress: impl FnMut(Stats) -> bool,
+    elevated: bool,
 ) -> Result<Stats> {
     ensure!(
         !roots.is_empty() && roots.iter().all(|p| p.is_absolute() && p.is_dir()),
@@ -125,7 +130,7 @@ pub fn build(
     c.execute_batch("PRAGMA cache_size=-8192; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;
  PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
  CREATE TABLE items(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,kind INTEGER,size INTEGER,modified INTEGER);
- CREATE INDEX children ON items(parent);
+ 
  CREATE TABLE dirs(id INTEGER PRIMARY KEY,drive TEXT,frn INTEGER,path TEXT);
  CREATE INDEX refs ON dirs(drive,frn);
  CREATE VIRTUAL TABLE names USING fts5(name,content='items',content_rowid='id',tokenize='trigram',columnsize=0);
@@ -156,7 +161,11 @@ pub fn build(
                 params![drive, j, cursor],
             )?;
         }
-        scan.walk(root.clone(), -1 - i as i64, &drive)?;
+        if elevated {
+            mft::load(&mut scan, root, -1 - i as i64, &drive)?;
+        } else {
+            scan.walk(root.clone(), -1 - i as i64, &drive)?;
+        }
     }
     let stats = scan.stats;
     ensure!(progress(stats), "Cancelled");
@@ -173,7 +182,9 @@ pub fn build(
         ],
     )?;
     c.execute_batch("COMMIT;")?;
+    c.execute_batch("CREATE INDEX children ON items(parent);")?;
     sort_indexes(&c, || progress(stats))?;
+    storage::init(&c)?;
     ensure!(progress(stats), "Cancelled");
     c.close().map_err(|(_, e)| e)?;
     fs::File::options().write(true).open(&tmp)?.sync_all()?;
