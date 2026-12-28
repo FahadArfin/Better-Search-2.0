@@ -122,11 +122,16 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             1
         }
 
+        WM_NOTIFY
+            if matches!(w, 93 | 94) && l != 0 && (*(l as *const NMHDR)).code == NM_CUSTOMDRAW =>
+        {
+            ui::slider(&*(l as *const NMCUSTOMDRAW))
+        }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let dc = w as HDC;
             let [base, panel, fg, muted, _, _, _, _] = ui::colors();
             let id = GetDlgCtrlID(l as HWND);
-            let bg = if matches!(id, 1 | 8 | 11 | 18 | 31 | 32 | 92 | 95) {
+            let bg = if matches!(id, 1 | 8 | 11 | 18 | 31 | 32 | 92) {
                 panel
             } else {
                 base
@@ -390,9 +395,11 @@ unsafe fn run() -> anyhow::Result<()> {
     let clock = child(92, w!("STATIC"), "", 0x280);
     let seek = child(93, TRACKBAR_CLASSW, "", TBS_NOTICKS | WS_TABSTOP);
     let volume = child(94, TRACKBAR_CLASSW, "", TBS_NOTICKS | WS_TABSTOP);
-    let sound = child(95, w!("STATIC"), "Vol", 0x280);
+    let sound = button(95, "Mute");
+    let theater = button(96, "Expand video");
+    let mut audible = 60;
     let mut player: Option<video::Session> = None;
-    let controls = [screen, play, clock, seek, volume, sound];
+    let controls = [screen, play, clock, seek, volume, sound, theater];
     for ctl in controls {
         ShowWindow(ctl, SW_HIDE);
     }
@@ -775,14 +782,17 @@ unsafe fn run() -> anyhow::Result<()> {
                     let video = search && inspecting && ui::VIDEO.get();
                     let vx = x - pw + 10;
                     let vw = pw - 40;
-                    let vh = (y - 251).clamp(45, (vw * 9 / 16).max(45));
-                    let vy = 162 + vh + 6;
+                    let vh = ui::video_height(vw, y);
+                    let vy = 162 + vh;
+                    let vol_width = (vw - 222).clamp(42, 100);
+                    let speaker_x = vx + vw - 38 - vol_width - 32;
                     layout.place(screen, vx, 162, vw, vh, video && player.is_some());
-                    layout.place(play, vx, vy + 24, 60, 32, video);
-                    layout.place(clock, vx + 66, vy + 24, vw - 177, 32, video);
-                    layout.place(seek, vx, vy, vw, 22, video);
-                    layout.place(sound, vx + vw - 107, vy + 24, 29, 32, video);
-                    layout.place(volume, vx + vw - 77, vy + 28, 77, 24, video);
+                    layout.place(seek, vx, vy, vw, 24, video);
+                    layout.place(play, vx, vy + 24, 38, 38, video);
+                    layout.place(clock, vx + 46, vy + 24, speaker_x - vx - 46, 38, video);
+                    layout.place(sound, speaker_x, vy + 24, 32, 38, video);
+                    layout.place(volume, speaker_x + 32, vy + 31, vol_width, 24, video);
+                    layout.place(theater, vx + vw - 32, vy + 24, 32, 38, video);
                     let width = x - l - 32 - pw;
                     let field = ui::field_left();
                     for (ctrl, a, b, w, ht) in [
@@ -850,7 +860,34 @@ unsafe fn run() -> anyhow::Result<()> {
                         PostMessageW(h, ACTION, 10, 0);
                     }
                 }
+                96 if ui::VIDEO.get() => {
+                    let large = !ui::THEATER.get();
+                    ui::THEATER.set(large);
+                    label(
+                        theater,
+                        if large {
+                            "Shrink video"
+                        } else {
+                            "Expand video"
+                        },
+                    );
+                    PostMessageW(h, ACTION, 10, 0);
+                }
+                95 => {
+                    let level = SendMessageW(volume, WM_USER, 0, 0);
+                    let next = if level == 0 {
+                        audible
+                    } else {
+                        audible = level;
+                        0
+                    };
+                    SendMessageW(volume, TBM_SETPOS, 1, next);
+                    PostMessageW(h, ACTION, 94, next);
+                }
                 93 | 94 => {
+                    if msg.wParam == 94 {
+                        label(sound, if msg.lParam == 0 { "Unmute" } else { "Mute" });
+                    }
                     if let Some(session) = &player {
                         session.send(if msg.wParam == 93 {
                             video::Command::Seek(msg.lParam as u32)
@@ -998,6 +1035,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     }
                     player = None;
                     if ui::VIDEO.replace(false) {
+                        PostMessageW(h, ACTION, 10, 0);
                         for ctl in controls {
                             ShowWindow(ctl, SW_HIDE);
                         }
@@ -1199,6 +1237,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     label(status, "");
                     player = None;
                     if ui::VIDEO.replace(false) {
+                        PostMessageW(h, ACTION, 10, 0);
                         for ctl in controls {
                             ShowWindow(ctl, SW_HIDE);
                         }
@@ -1497,8 +1536,18 @@ unsafe fn run() -> anyhow::Result<()> {
                                 if GetCapture() != seek {
                                     SendMessageW(seek, TBM_SETPOS, 1, state.position as isize);
                                 }
-                                if input(clock) != state.time {
-                                    label(clock, &state.time);
+                                let mut bounds = RECT::default();
+                                GetClientRect(clock, &mut bounds);
+                                let time = if bounds.right < 130 && state.time.len() > 11 {
+                                    state
+                                        .time
+                                        .split_once(" / ")
+                                        .map_or(state.time.as_str(), |t| t.0)
+                                } else {
+                                    &state.time
+                                };
+                                if input(clock) != time {
+                                    label(clock, time);
                                 }
                             }
                             Err(err) => {
@@ -1514,13 +1563,15 @@ unsafe fn run() -> anyhow::Result<()> {
                     {
                         match data {
                             Content::Video(poster) => {
+                                ui::THEATER.set(false);
+                                label(theater, "Expand video");
                                 ui::VIDEO.set(true);
                                 ui::IMAGE.set(poster.map(|p| *p));
                                 label(play, "Play");
                                 EnableWindow(play, 1);
                                 EnableWindow(seek, 0);
                                 SendMessageW(seek, TBM_SETPOS, 1, 0);
-                                label(clock, "");
+                                label(clock, "0:00");
                                 PostMessageW(h, ACTION, 10, 0);
                             }
                             Content::Text(text) => {

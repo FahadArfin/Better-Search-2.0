@@ -19,6 +19,7 @@ pub const NAV: [(&str, &str, &str); 9] = [
 thread_local! {
  static FADE:Cell<Option<(usize,Instant)>>=const{Cell::new(None)};
  pub static SIDE:Cell<i32>=const{Cell::new(188)};
+ pub static THEATER:Cell<bool>=const{Cell::new(false)};
  pub static VIDEO:Cell<bool>=const{Cell::new(false)};
  pub static IMAGE:RefCell<Option<Content>>=const{RefCell::new(None)};
  pub static DETAILS:RefCell<String>=const{RefCell::new(String::new())};
@@ -215,12 +216,18 @@ unsafe fn draw_face(
 }
 
 pub fn preview_width(x: i32) -> i32 {
-    if PREVIEW.get() {
+    if PREVIEW.get() && VIDEO.get() && THEATER.get() {
+        (x - left() - 330).clamp(285, 1400)
+    } else if PREVIEW.get() {
         ((x - left()) * 39 / 100).clamp(285, 560)
     } else {
         0
     }
 }
+pub fn video_height(width: i32, height: i32) -> i32 {
+    (height - 251).clamp(45, (width * 9 / 16).max(45))
+}
+
 fn columns(x: i32) -> (i32, i32, i32) {
     let size = x - 94;
     let date = if x >= 620 {
@@ -305,6 +312,14 @@ unsafe fn surface(dc: HDC, x: i32, y: i32) {
         fill(dc, rect(left, 74, 1, y - 90), line, 0);
         DETAILS.with_borrow(|v| text(dc, rect(left + 17, 112, pw - 42, 25), v, muted, 14, false));
         fill(dc, rect(left + 16, 146, pw - 43, 1), line, 0);
+        if VIDEO.get() {
+            fill(
+                dc,
+                rect(x - pw + 10, 162, pw - 40, video_height(pw - 40, y)),
+                0x080a0d,
+                0,
+            );
+        }
         IMAGE.with_borrow(|image| {
             if let Some(Content::Picture {
                 width,
@@ -314,13 +329,13 @@ unsafe fn surface(dc: HDC, x: i32, y: i32) {
             }) = image
             {
                 let available = if VIDEO.get() {
-                    (y - 251).clamp(45, ((pw - 40) * 9 / 16).max(45))
+                    video_height(pw - 40, y)
                 } else {
                     (y - 214).max(1)
                 };
-                let scale = ((pw - 44) as f64 / *width as f64)
+                let scale = ((pw - if VIDEO.get() { 40 } else { 44 }) as f64 / *width as f64)
                     .min(available as f64 / *height as f64)
-                    .min(1.);
+                    .min(if VIDEO.get() { f64::INFINITY } else { 1. });
                 let w = (*width as f64 * scale).round().max(1.) as i32;
                 let ht = (*height as f64 * scale).round().max(1.) as i32;
                 let bitmap = BITMAPINFO {
@@ -338,8 +353,16 @@ unsafe fn surface(dc: HDC, x: i32, y: i32) {
                 SetBrushOrgEx(dc, 0, 0, nil());
                 StretchDIBits(
                     dc,
-                    left + (pw - 11 - w) / 2,
-                    162,
+                    if VIDEO.get() {
+                        x - pw + 10 + (pw - 40 - w) / 2
+                    } else {
+                        left + (pw - 11 - w) / 2
+                    },
+                    if VIDEO.get() {
+                        162 + (available - ht) / 2
+                    } else {
+                        162
+                    },
                     w,
                     ht,
                     0,
@@ -414,6 +437,39 @@ pub unsafe fn date(ts: i64) -> String {
     format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
 }
 
+// Keep native dragging, keyboard and accessibility behavior, including DPI-dependent thumb travel.
+pub unsafe fn slider(d: &NMCUSTOMDRAW) -> LRESULT {
+    if d.dwDrawStage != CDDS_PREPAINT {
+        return 0;
+    }
+    let hwnd = d.hdr.hwndFrom;
+    let [_, panel, fg, _, accent, _, line, _] = colors();
+    let mut thumb = RECT::default();
+    SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, &mut thumb as *mut _ as isize);
+    let center = (thumb.left + thumb.right) / 2;
+    let mut bounds = RECT::default();
+    GetClientRect(hwnd, &mut bounds);
+    let mid = bounds.bottom / 2;
+    fill(d.hdc, bounds, panel, 0);
+    fill(d.hdc, rect(4, mid - 2, bounds.right - 8, 5), line, 5);
+    if IsWindowEnabled(hwnd) != 0 {
+        fill(d.hdc, rect(4, mid - 2, center - 3, 5), accent, 5);
+        let radius = if GetFocus() == hwnd { 6 } else { 5 };
+        fill(
+            d.hdc,
+            rect(
+                center - radius,
+                mid - radius,
+                2 * radius + 1,
+                2 * radius + 1,
+            ),
+            fg,
+            2 * radius + 1,
+        );
+    }
+    CDRF_SKIPDEFAULT as _
+}
+
 pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
     let dc = d.hDC;
     let r = d.rcItem;
@@ -476,6 +532,46 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
         || (id == DRIVE.get() && dashboard::TAB.get() != 52)
         || (id == 16 && PREVIEW.get());
     let hot = pressed || d.itemState & (ODS_HOTLIGHT | ODS_FOCUS) != 0;
+    if matches!(id, 91 | 95 | 96) {
+        let title = input(d.hwndItem);
+        fill(dc, r, panel, 0);
+        let primary = id == 91;
+        if primary || hot {
+            let color = if primary {
+                if hot { mix(accent, fg, 0.27) } else { accent }
+            } else {
+                selected
+            };
+            let diameter = if primary { 36 } else { 32 };
+            fill(
+                dc,
+                rect(
+                    (x - diameter) / 2,
+                    (ht - diameter) / 2,
+                    diameter + 1,
+                    diameter + 1,
+                ),
+                color,
+                diameter,
+            );
+        }
+        let glyph = match title.as_str() {
+            "Play" => "\u{e768}",
+            "Pause" => "\u{e769}",
+            "Wait" => "\u{e712}",
+            "Mute" => "\u{e767}",
+            "Unmute" => "\u{e74f}",
+            "Expand video" => "\u{e740}",
+            _ => "\u{e73f}",
+        };
+        icon(
+            dc,
+            rect((x - 17) / 2 + i32::from(title == "Play"), 0, 22, ht),
+            glyph,
+            if primary { panel } else { fg },
+        );
+        return;
+    }
     let bg = if side || id == 31 || id == 32 {
         panel
     } else {
@@ -492,7 +588,7 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
             mix(bg, selected, if active { 1. - amount } else { amount }),
             6,
         );
-    } else if matches!(id, 16 | 33 | 91) {
+    } else if matches!(id, 16 | 33) {
         fill(dc, r, if active || hot { accent } else { line }, 7);
         fill(
             dc,

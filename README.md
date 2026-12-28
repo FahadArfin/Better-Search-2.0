@@ -2,7 +2,7 @@
 
 A native Windows file finder written in Rust. Search a disk-backed index, monitor NTFS changes and inspect results without keeping millions of names in the application heap.
 
-[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.9/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.9)
+[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.10/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.10)
 
 ![Graphite desktop with a sample directory](preview.png)
 
@@ -42,7 +42,7 @@ The launcher needs an available system hotkey. Choose Graphite, Midnight or Sea 
 
 **Preview** shows the filename, modification date and size above the contents. It displays up to 64 KiB of UTF-8 or BOM-marked UTF-16 text, extracts text from DOCX and DOCM without running macros, and uses Windows decoders for common images and the first page of PDFs. Image format support depends on installed codecs. The image and PDF limit is 128 MiB, with a 64-megapixel limit for decoded images. Word previews accept files up to 16 MiB with up to 2 MiB of main document XML. Offline files, reparse points and unsupported formats may be unavailable.
 
-**Video** starts only when you press Play in Preview. Use the timeline to seek, the Play/Pause button to pause or resume, and the volume slider to adjust playback. Changing selection, closing Preview or leaving Search stops playback. Local MP4, M4V, MOV, MKV, AVI, WebM, WMV, MPEG and transport stream support depends on Windows Media Foundation and the installed codecs. No external player or FFmpeg installation is required.
+**Video** starts only when you press Play in Preview. Use the timeline to seek, the Play/Pause button to pause or resume, and the speaker button to mute or restore the last volume. Drag the volume slider for finer adjustments. The diagonal arrows expand the video alongside the search results or return it to the regular preview width. Changing selection, closing Preview or leaving Search stops playback. Local MP4, M4V, MOV, MKV, AVI, WebM, WMV, MPEG and transport stream support depends on Windows Media Foundation and the installed codecs. No external player or FFmpeg installation is required.
 
 **Duplicates** compares a selected nonempty file byte for byte against local same-size candidates across the live index in 32 KiB chunks. Comparison is opt-in, skips unavailable files and does not delete anything. Results reflect the state of files during comparison. Changing files or incomplete coverage can affect matches.
 
