@@ -4,9 +4,9 @@
 
 **Find files, preview documents and explore disk usage in a native Rust app.**
 
-[**Download for Windows x64 ↓**](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.19/better-search.exe)　·　[Website](https://fahadarfin.github.io/Better-Search-2.0/)　·　[CLI & checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.19)　·　[User guide](GUIDE.md)
+[**Download for Windows x64 ↓**](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.20/better-search.exe)　·　[Website](https://fahadarfin.github.io/Better-Search-2.0/)　·　[CLI & checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.20)　·　[User guide](GUIDE.md)
 
-Portable, unsigned preview **v0.4.19**  ·  [MIT license](LICENSE)  ·  [Privacy policy](PRIVACY.md)  ·  [Code signing policy](CODE_SIGNING.md)
+Portable, unsigned preview **v0.4.20**  ·  [MIT license](LICENSE)  ·  [Privacy policy](PRIVACY.md)  ·  [Code signing policy](CODE_SIGNING.md)
 
 </div>
 
@@ -71,7 +71,7 @@ Screenshots show v0.4.17 with a sample project and a filtered live process view.
 
 **Local storage** · The index contains unencrypted names, paths and metadata under `%LOCALAPPDATA%\BetterSearch`. Rebuilds need temporary disk space. Drives without readable NTFS journals need manual refreshes.
 
-**SSD-friendly mode** is on by default. Journal checks wait 60–180 seconds between passes. Use **Refresh** to check now or **Settings → Read / write activity** to see session counters. [How background updates work](GUIDE.md#background-io)
+**SSD-friendly mode** is on by default. Automatic updates slow down after heavy writes. The app targets 420 MB of process writes per day, with no guaranteed cap. A busy session can delay results by up to an hour between checks. Use **Refresh** to catch up now or **Settings → Read / write activity** to see session counters and frequently changed folders. [How background updates work](GUIDE.md#background-io)
 
 **Code signing policy** · We applied to the SignPath Foundation for free signing. Current previews are unsigned. [Review the signing process](CODE_SIGNING.md) before downloading.
 
