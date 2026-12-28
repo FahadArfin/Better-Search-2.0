@@ -2,7 +2,7 @@
 
 A native Windows file finder written in Rust. Search a disk-backed index, monitor NTFS changes and inspect results without keeping millions of names in the application heap.
 
-[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.13/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.13)
+[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.14/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.14)
 
 ![Graphite desktop with a sample directory](preview.png)
 

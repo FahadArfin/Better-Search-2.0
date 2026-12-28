@@ -535,25 +535,37 @@ fn tiles(nodes: &[Node], r: RECT, first: usize, out: &mut Vec<(RECT, usize)>) {
     tiles(&nodes[..k], a, first, out);
     tiles(&nodes[k..], b, first + k, out);
 }
-unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
+unsafe fn segments(
+    dc: HDC,
+    right: i32,
+    top: i32,
+    selected: Jump,
+    hover: Option<Jump>,
+    hits: &mut Vec<(RECT, Jump)>,
+) -> i32 {
     let [_, card, ink, muted, accent, _, line, _] = colors();
-    b.ring.clear();
-    b.ring.unroll = b.fraction();
-    let f = &b.folder;
-    let hits = &mut b.targets;
-    text(dc, rect(28, 62, 230, 44), "Disk usage", ink, 25, true);
-    let start = x - 382;
-    fill(dc, rect(start, 65, 307, 38), line, 12);
-    fill(dc, rect(start + 1, 66, 305, 36), card, 11);
-    for (view, label, offset, width) in [
-        (View::Rings, "Rings", 3, 96),
-        (View::Bars, "Bars", 99, 91),
-        (View::Map, "Treemap", 190, 114),
-    ] {
-        let r = rect(start + offset, 68, width, 32);
-        let action = Jump::Chart(view);
-        let active = b.view == view;
-        let hot = b.hover == Some(action);
+    let options = match selected {
+        Jump::Chart(_) => [
+            (Jump::Chart(View::Rings), "Rings", 96),
+            (Jump::Chart(View::Bars), "Bars", 91),
+            (Jump::Chart(View::Map), "Treemap", 114),
+        ],
+        Jump::Layout(_) => [
+            (Jump::Layout(Panes::Chart), "Chart", 96),
+            (Jump::Layout(Panes::Split), "Split", 88),
+            (Jump::Layout(Panes::List), "List", 80),
+        ],
+        _ => unreachable!(),
+    };
+    let total = 6 + options.iter().map(|v| v.2).sum::<i32>();
+    let start = right - total;
+    fill(dc, rect(start, top, total, 38), line, 12);
+    fill(dc, rect(start + 1, top + 1, total - 2, 36), card, 11);
+    let mut left = start + 3;
+    for (action, label, width) in options {
+        let r = rect(left, top + 3, width, 32);
+        let active = action == selected;
+        let hot = hover == Some(action);
         let bg = if active {
             colors()[5]
         } else if hot {
@@ -572,8 +584,9 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
             fill(dc, r, bg, 9);
         }
         let a = r.left + 14;
-        match view {
-            View::Rings => {
+        let y = top + 11;
+        match action {
+            Jump::Chart(View::Rings) => {
                 // Subpixel edge coverage keeps the two thin arcs smooth at 16 px.
                 for y in 0..16 {
                     for x in 0..16 {
@@ -584,25 +597,59 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
                         }
                         let coverage = (1.9 - (dx.hypot(dy) - 6.5).abs()).clamp(0., 1.);
                         if coverage > 0. {
-                            SetPixelV(dc, a + x, 76 + y, ui::rgb(ui::mix(bg, fg, coverage)));
+                            SetPixelV(dc, a + x, top + 11 + y, ui::rgb(ui::mix(bg, fg, coverage)));
                         }
                     }
                 }
             }
-            View::Bars => {
+            Jump::Chart(View::Bars) => {
                 for (i, w) in [16, 11, 7].into_iter().enumerate() {
-                    fill(dc, rect(a, 77 + 5 * i as i32, w, 3), fg, 0);
+                    fill(dc, rect(a, y + 1 + 5 * i as i32, w, 3), fg, 0);
                 }
             }
-            View::Map => {
-                fill(dc, rect(a, 77, 7, 14), fg, 0);
-                fill(dc, rect(a + 9, 77, 7, 8), fg, 0);
-                fill(dc, rect(a + 9, 87, 7, 4), fg, 0);
+            Jump::Chart(View::Map) => {
+                fill(dc, rect(a, y + 1, 7, 14), fg, 0);
+                fill(dc, rect(a + 9, y + 1, 7, 8), fg, 0);
+                fill(dc, rect(a + 9, y + 11, 7, 4), fg, 0);
             }
+            Jump::Layout(Panes::Chart) => {
+                for (i, h) in [7, 14, 10].into_iter().enumerate() {
+                    fill(dc, rect(a + i as i32 * 6, y + 15 - h, 4, h), fg, 0);
+                }
+            }
+            Jump::Layout(Panes::Split) => {
+                fill(dc, rect(a, y + 1, 16, 14), fg, 4);
+                fill(dc, rect(a + 2, y + 3, 7, 10), bg, 1);
+            }
+            Jump::Layout(Panes::List) => {
+                for dy in [1, 6, 11] {
+                    fill(dc, rect(a, y + dy, 3, 3), fg, 0);
+                    fill(dc, rect(a + 5, y + dy, 11, 3), fg, 0);
+                }
+            }
+            _ => unreachable!(),
         }
-        text(dc, rect(a + 24, 68, width - 41, 32), label, fg, 14, true);
+        text(
+            dc,
+            rect(a + 24, top + 3, width - 41, 32),
+            label,
+            fg,
+            14,
+            true,
+        );
         hits.push((r, action));
+        left += width;
     }
+    start
+}
+unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
+    let [_, card, ink, muted, accent, _, line, _] = colors();
+    b.ring.clear();
+    b.ring.unroll = b.fraction();
+    let f = &b.folder;
+    let hits = &mut b.targets;
+    text(dc, rect(28, 62, 230, 44), "Disk usage", ink, 25, true);
+    segments(dc, x - 75, 65, Jump::Chart(b.view), b.hover, hits);
     let refresh = rect(x - 65, 68, 37, 32);
     fill(
         dc,
@@ -678,9 +725,11 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
             hits.push((r, action));
         }
     }
+    let layout_left = segments(dc, x - 28, 164, Jump::Layout(b.panes), b.hover, hits);
+    let summary_left = layout_left - 194;
     if b.depth > 0 {
         let mut left = 28;
-        let limit = x - 385;
+        let limit = summary_left - 12;
         let depth = b.depth;
         let names: Vec<_> = f
             .path
@@ -721,11 +770,18 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
             }
         }
     } else {
-        text(dc, rect(28, 166, x - 380, 34), "All drives", ink, 18, true);
+        text(
+            dc,
+            rect(28, 166, summary_left - 40, 34),
+            "All drives",
+            ink,
+            18,
+            true,
+        );
     }
     text(
         dc,
-        rect(x - 374, 166, 162, 34),
+        rect(summary_left, 166, 185, 34),
         &if b.loading {
             "Updating folder…".into()
         } else {
@@ -740,37 +796,6 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         14,
         true,
     );
-    for (i, (pane, title)) in [
-        (Panes::Chart, "Chart"),
-        (Panes::Split, "Split"),
-        (Panes::List, "List"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let r = rect(x - 206 + i as i32 * 61, 168, 56, 30);
-        let action = Jump::Layout(pane);
-        let active = b.panes == pane;
-        fill(
-            dc,
-            r,
-            if active || b.hover == Some(action) {
-                colors()[5]
-            } else {
-                card
-            },
-            5,
-        );
-        text(
-            dc,
-            rect(r.left + 9, 168, 46, 30),
-            title,
-            if active { accent } else { muted },
-            14,
-            true,
-        );
-        hits.push((r, action));
-    }
     let split = match b.panes {
         Panes::Chart => x - 16,
         Panes::List => 28,
