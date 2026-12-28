@@ -309,7 +309,7 @@ pub(super) unsafe fn draw(dc: HDC, x: i32, y: i32, left: i32, b: &mut Board) {
     let date_x = col(105, modified);
     let dirs_x = col(77, detailed);
     let files_x = col(77, detailed);
-    let items_x = col(75, items);
+    let items_x = col(88, items);
     let size_x = col(if detailed { 100 } else { 83 }, true);
     let share_x = col(
         if w >= 850 {
