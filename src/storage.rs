@@ -1,13 +1,13 @@
 use super::*;
 pub(super) fn init(c: &Connection) -> Result<()> {
-    c.execute_batch("BEGIN; CREATE TABLE totals(id INTEGER PRIMARY KEY,bytes INTEGER);
- INSERT INTO totals SELECT parent, sum(CASE WHEN kind=0 THEN size ELSE 0 END) FROM items GROUP BY parent;
+    c.execute_batch("BEGIN; CREATE TABLE totals(id INTEGER PRIMARY KEY,bytes INTEGER,disk INTEGER);
+ INSERT INTO totals SELECT parent, sum(CASE WHEN kind=0 THEN size ELSE 0 END),sum(CASE WHEN kind=0 THEN max(0,allocated) ELSE 0 END) FROM items GROUP BY parent;
  CREATE TABLE dirty(id INTEGER PRIMARY KEY);
  CREATE TRIGGER track_add AFTER INSERT ON items BEGIN INSERT OR IGNORE INTO dirty VALUES(new.parent);END;
  CREATE TRIGGER track_drop AFTER DELETE ON items BEGIN INSERT OR IGNORE INTO dirty VALUES(old.parent); DELETE FROM totals WHERE id=old.id;END;
- CREATE TRIGGER track_size AFTER UPDATE OF size ON items BEGIN INSERT OR IGNORE INTO dirty VALUES(new.parent);END;
+ CREATE TRIGGER track_size AFTER UPDATE OF size,allocated ON items BEGIN INSERT OR IGNORE INTO dirty VALUES(new.parent);END;
  CREATE TEMP TABLE roll AS SELECT i.id,i.parent FROM dirs d JOIN items i ON i.id=d.id ORDER BY length(d.path) DESC;")?;
-    let mut put=c.prepare("UPDATE totals SET bytes=bytes+coalesce((SELECT bytes FROM totals WHERE id=?1),0) WHERE id=?2")?;
+    let mut put=c.prepare("UPDATE totals SET bytes=bytes+coalesce((SELECT bytes FROM totals WHERE id=?1),0),disk=disk+coalesce((SELECT disk FROM totals WHERE id=?1),0) WHERE id=?2")?;
     let mut q = c.prepare("SELECT id,parent FROM roll ORDER BY rowid")?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
@@ -28,7 +28,7 @@ pub(super) fn flush(c: &Connection) -> Result<()> {
         .query_map([], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in ids {
-        c.prepare_cached("INSERT OR REPLACE INTO totals SELECT ?1,coalesce(sum(CASE WHEN kind=0 THEN size ELSE coalesce(t.bytes,0) END),0) FROM items i LEFT JOIN totals t ON t.id=i.id WHERE i.parent=?1")?.execute([id])?;
+        c.prepare_cached("INSERT OR REPLACE INTO totals SELECT ?1,coalesce(sum(CASE WHEN kind=0 THEN size ELSE coalesce(t.bytes,0) END),0),coalesce(sum(CASE WHEN kind=0 THEN max(0,i.allocated) ELSE coalesce(t.disk,0) END),0) FROM items i LEFT JOIN totals t ON t.id=i.id WHERE i.parent=?1")?.execute([id])?;
     }
     c.execute("DELETE FROM dirty", [])?;
     Ok(())
@@ -51,20 +51,31 @@ pub struct Folder {
     pub offset: usize,
 }
 pub fn browse(db: &Path, id: Option<i64>, offset: usize) -> Result<Folder> {
+    browse_mode(db, id, offset, false)
+}
+pub fn browse_mode(db: &Path, id: Option<i64>, offset: usize, disk: bool) -> Result<Folder> {
     let c = reader(db)?;
+    let sql = |s: &str| {
+        if disk {
+            s.replace("t.bytes", "t.disk")
+                .replace("i.size", "max(0,i.allocated)")
+        } else {
+            s.to_owned()
+        }
+    };
     ensure!(
         c.table_exists(None, "totals")?,
         "Rebuild the index to enable Storage."
     );
-    let roots=c.prepare("SELECT d.id,d.path,coalesce(t.bytes,0) FROM dirs d LEFT JOIN totals t ON t.id=d.id WHERE d.id<0 ORDER BY d.id DESC")?.query_map([],|r|Ok(Node{id:r.get(0)?,name:r.get(1)?,folder:true,bytes:r.get(2)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let roots=c.prepare(&sql("SELECT d.id,d.path,coalesce(t.bytes,0) FROM dirs d LEFT JOIN totals t ON t.id=d.id WHERE d.id<0 ORDER BY d.id DESC"))?.query_map([],|r|Ok(Node{id:r.get(0)?,name:r.get(1)?,folder:true,bytes:r.get(2)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let chosen = id
         .or_else(|| roots.first().map(|r| r.id))
         .ok_or_else(|| anyhow::anyhow!("No indexed roots"))?;
-    let (path,total)=c.query_row("SELECT d.path,coalesce(t.bytes,0) FROM dirs d LEFT JOIN totals t ON t.id=d.id WHERE d.id=?",[chosen],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let (path,total)=c.query_row(&sql("SELECT d.path,coalesce(t.bytes,0) FROM dirs d LEFT JOIN totals t ON t.id=d.id WHERE d.id=?"),[chosen],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let count = c.query_row("SELECT count(*) FROM items WHERE parent=?", [chosen], |r| {
         r.get::<_, i64>(0)
     })? as usize;
-    let children=c.prepare("SELECT i.id,i.name,i.kind,CASE WHEN i.kind=0 THEN i.size ELSE coalesce(t.bytes,0) END AS n FROM items i LEFT JOIN totals t ON i.id=t.id WHERE i.parent=? ORDER BY n DESC,i.name LIMIT 24 OFFSET ?")?.query_map(params![chosen,offset as i64],|r|Ok(Node{id:r.get(0)?,name:r.get(1)?,folder:r.get::<_,i64>(2)?==1,bytes:r.get(3)?}))?.collect::<rusqlite::Result<_>>()?;
+    let children=c.prepare(&sql("SELECT i.id,i.name,i.kind,CASE WHEN i.kind=0 THEN i.size ELSE coalesce(t.bytes,0) END AS n FROM items i LEFT JOIN totals t ON i.id=t.id WHERE i.parent=? ORDER BY n DESC,i.name LIMIT 24 OFFSET ?"))?.query_map(params![chosen,offset as i64],|r|Ok(Node{id:r.get(0)?,name:r.get(1)?,folder:r.get::<_,i64>(2)?==1,bytes:r.get(3)?}))?.collect::<rusqlite::Result<_>>()?;
     Ok(Folder {
         roots,
         path,

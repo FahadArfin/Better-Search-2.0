@@ -14,6 +14,7 @@ enum Jump {
     More(bool),
     Sort(bool),
     Refresh,
+    Mode,
 }
 #[derive(Default)]
 pub struct Board {
@@ -23,6 +24,7 @@ pub struct Board {
     pub samples: Vec<[f64; 3]>,
     pub epoch: usize,
     cap: usize,
+    logical: bool,
     targets: Vec<(RECT, Jump)>,
     trail: Vec<(Option<i64>, usize)>,
     cpu: bool,
@@ -37,8 +39,9 @@ impl Board {
         let (id, offset) = self.trail.last().copied().unwrap_or_default();
         self.epoch += 1;
         let epoch = self.epoch;
+        let disk = !self.logical;
         thread::spawn(move || {
-            let result = storage::browse(&db, id, offset).map_err(|e| e.to_string());
+            let result = storage::browse_mode(&db, id, offset, disk).map_err(|e| e.to_string());
             let _ = tx.send(Event::Storage(epoch, result));
         });
     }
@@ -128,6 +131,12 @@ impl Board {
                 };
             }
             Jump::Refresh => (),
+            Jump::Mode => {
+                self.logical = !self.logical;
+                if let Some(v) = self.trail.last_mut() {
+                    v.1 = 0;
+                }
+            }
         }
         if !matches!(j, Jump::More(_)) {
             self.page = 0;
@@ -195,6 +204,17 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         rect(x - 122, 68, 94, 32),
         "Refresh",
         Jump::Refresh,
+        hits,
+    );
+    link(
+        dc,
+        rect(x - 315, 68, 182, 32),
+        if b.logical {
+            "Size: Logical  ⇄"
+        } else {
+            "Size: On disk  ⇄"
+        },
+        Jump::Mode,
         hits,
     );
     if !b.error.is_empty() {
@@ -407,7 +427,11 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
     text(
         dc,
         rect(30, y - 41, x - 60, 36),
-        "Choose a folder to drill down or a file to reveal it. Indexed sizes count paths. Compression and hard links affect disk usage.",
+        if b.logical {
+            "Logical file lengths, counted per path. Select a folder to explore or a file to reveal in Explorer."
+        } else {
+            "Estimated file allocation. Drive usage also includes filesystem overhead. Select a folder to explore or a file to reveal."
+        },
         muted,
         14,
         false,

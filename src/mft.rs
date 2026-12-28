@@ -32,7 +32,7 @@ fn string(b: &[u8], p: usize, len: usize) -> Result<String> {
 }
 fn records(
     b: &[u8],
-    mut emit: impl FnMut(i64, i64, &str, i64, i64, i64) -> Result<()>,
+    mut emit: impl FnMut(i64, i64, &str, i64, i64, i64, i64) -> Result<()>,
 ) -> Result<()> {
     let mut p = u(b, 4)?;
     for i in 0..u(b, 0)? {
@@ -45,6 +45,7 @@ fn records(
             big(b, p + info + 16)? / 10_000_000 - 11644473600
         };
         let mut size = 0;
+        let mut allocated = 0;
         let mut off = u(b, p + 28)?;
         while off != 0 {
             let s = p + off;
@@ -52,6 +53,7 @@ fn records(
                 let stream = string(b, s + 48, u(b, s + 44)?)?;
                 if stream.is_empty() || stream == "::$DATA" || stream == "$DATA" {
                     size = big(b, s + 24)?.max(0);
+                    allocated = big(b, s + 16)?.max(0);
                     break;
                 }
             }
@@ -74,7 +76,8 @@ fn records(
                     && name != "."
                     && name != ".."
                 {
-                    emit(frn, parent, &name, folder as i64, size, when)?;
+                    emit(frn, parent, &name, folder as i64, size, when, allocated)?;
+                    allocated = -1;
                 }
             }
             let step = u(b, n)?;
@@ -99,7 +102,7 @@ pub(super) fn load(scan: &mut Scan<'_>, root: &Path, root_id: i64, drive: &str) 
         .map_err(|e| anyhow::anyhow!("Opening {drive} needs Windows elevation: {e}"))?;
     let frn = ntfs::info(&ntfs::open(root, 128)?)?;
     let c = scan.c;
-    c.execute_batch("CREATE TEMP TABLE stage(id INTEGER PRIMARY KEY,frn INTEGER,parent INTEGER,name TEXT,kind INTEGER,size INTEGER,modified INTEGER);")?;
+    c.execute_batch("CREATE TEMP TABLE stage(id INTEGER PRIMARY KEY,frn INTEGER,parent INTEGER,name TEXT,kind INTEGER,size INTEGER,modified INTEGER,allocated INTEGER);")?;
     let base: i64 = c.query_row("SELECT coalesce(max(id),0) FROM items", [], |r| r.get(0))?;
     let mut id = base;
     let mut req = QUERY_FILE_LAYOUT_INPUT {
@@ -134,15 +137,18 @@ pub(super) fn load(scan: &mut Scan<'_>, root: &Path, root_id: i64, drive: &str) 
         }
         req.Flags &= !QUERY_FILE_LAYOUT_RESTART;
         ensure!(n >= 16 && u(&buf, 0)? > 0, "Empty layout block");
-        let mut stmt = c.prepare_cached("INSERT INTO stage VALUES(?,?,?,?,?,?,?)")?;
-        records(&buf[..n as usize], |f, parent, name, k, size, modified| {
-            if f == frn {
-                return Ok(());
-            }
-            id += 1;
-            stmt.execute(params![id, f, parent, name, k, size, modified])?;
-            Ok(())
-        })?;
+        let mut stmt = c.prepare_cached("INSERT INTO stage VALUES(?,?,?,?,?,?,?,?)")?;
+        records(
+            &buf[..n as usize],
+            |f, parent, name, k, size, modified, allocated| {
+                if f == frn {
+                    return Ok(());
+                }
+                id += 1;
+                stmt.execute(params![id, f, parent, name, k, size, modified, allocated])?;
+                Ok(())
+            },
+        )?;
     }
     ensure!(id > base, "No MFT entries");
     resolve(scan, root_id, drive, frn)?;
@@ -171,8 +177,8 @@ fn resolve(scan: &mut Scan<'_>, root_id: i64, drive: &str, frn: i64) -> Result<(
             |r| r.get(0),
         )?;
         let Some(stop) = stop else { break };
-        let n=c.execute("INSERT INTO items(id,parent,name,kind,size,modified)
- SELECT s.id,d.id,s.name,s.kind,s.size,s.modified FROM stage s CROSS JOIN dirs d ON d.frn=s.parent AND d.drive=?1
+        let n=c.execute("INSERT INTO items(id,parent,name,kind,size,modified,allocated)
+ SELECT s.id,d.id,s.name,s.kind,s.size,s.modified,s.allocated FROM stage s CROSS JOIN dirs d ON d.frn=s.parent AND d.drive=?1
  WHERE s.id>?2 AND s.id<=?3 AND (s.kind=0 OR EXISTS(SELECT 1 FROM dirs WHERE id=s.id))",params![drive,last,stop])?;
         c.execute(
             "INSERT INTO names(rowid,name) SELECT id,name FROM items WHERE id>? AND id<=?",
@@ -228,13 +234,13 @@ mod tests {
         b[120] = 42;
         b[168..176].copy_from_slice(&116444736010000000i64.to_le_bytes());
         let mut count = 0;
-        records(&b, |id, p, name, k, size, date| {
+        records(&b, |id, p, name, k, size, date, _| {
             count += 1;
             assert_eq!((id, p, name, k, size, date), (7, 5, "ABC", 0, 42, 1));
             Ok(())
         })?;
         assert_eq!(count, 1);
-        assert!(records(&b[..80], |_, _, _, _, _, _| Ok(())).is_err());
+        assert!(records(&b[..80], |_, _, _, _, _, _, _| Ok(())).is_err());
         Ok(())
     }
 }

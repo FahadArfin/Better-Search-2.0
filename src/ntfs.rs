@@ -51,6 +51,7 @@ pub struct Entry {
     pub frn: i64,
     pub kind: i64,
     pub size: i64,
+    pub allocated: i64,
     pub modified: i64,
 }
 pub fn entries(
@@ -105,6 +106,7 @@ pub fn entries(
                     name,
                     kind,
                     size: row.EndOfFile,
+                    allocated: row.AllocationSize.max(0),
                     modified: row.LastWriteTime / 10000000 - 11644473600,
                 })?;
             }

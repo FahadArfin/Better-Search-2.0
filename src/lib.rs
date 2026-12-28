@@ -38,8 +38,17 @@ fn lock(db: &Path) -> Result<fs::File> {
     Ok(f)
 }
 fn add(c: &Connection, parent: i64, e: &ntfs::Entry) -> Result<i64> {
-    c.prepare_cached("INSERT INTO items(parent,name,kind,size,modified) VALUES(?,?,?,?,?)")?
-        .execute(params![parent, e.name, e.kind, e.size, e.modified])?;
+    c.prepare_cached(
+        "INSERT INTO items(parent,name,kind,size,modified,allocated) VALUES(?,?,?,?,?,?)",
+    )?
+    .execute(params![
+        parent,
+        e.name,
+        e.kind,
+        e.size,
+        e.modified,
+        e.allocated
+    ])?;
     let id = c.last_insert_rowid();
     c.prepare_cached("INSERT INTO names(rowid,name) VALUES(?,?)")?
         .execute(params![id, e.name])?;
@@ -129,7 +138,7 @@ fn build_inner(
     let c = Connection::open(&tmp)?;
     c.execute_batch("PRAGMA cache_size=-8192; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;
  PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
- CREATE TABLE items(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,kind INTEGER,size INTEGER,modified INTEGER);
+ CREATE TABLE items(id INTEGER PRIMARY KEY,parent INTEGER,name TEXT,kind INTEGER,size INTEGER,modified INTEGER,allocated INTEGER);
  
  CREATE TABLE dirs(id INTEGER PRIMARY KEY,drive TEXT,frn INTEGER,path TEXT);
  CREATE INDEX refs ON dirs(drive,frn);

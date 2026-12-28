@@ -82,8 +82,8 @@ impl Scan<'_> {
                     old.remove(&e.name);
                     if (size, modified) != (e.size, e.modified) {
                         self.c.execute(
-                            "UPDATE items SET size=?,modified=? WHERE id=?",
-                            params![e.size, e.modified, id],
+                            "UPDATE items SET size=?,modified=?,allocated=CASE WHEN allocated=-1 THEN -1 ELSE ? END WHERE id=?",
+                            params![e.size, e.modified,e.allocated, id],
                         )?;
                     }
                     return Ok(());
@@ -111,6 +111,9 @@ pub fn sync(db: &Path) -> Result<usize> {
     let mut c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     c.execute_batch("PRAGMA cache_size=-4096; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;")?;
     tune(&c, db, 2)?;
+    if c.prepare("SELECT allocated FROM items LIMIT 0").is_err() {
+        c.execute_batch("ALTER TABLE items ADD COLUMN allocated INTEGER;")?;
+    }
     let volumes = c
         .prepare("SELECT drive,journal,cursor FROM volumes")?
         .query_map([], |r| {
