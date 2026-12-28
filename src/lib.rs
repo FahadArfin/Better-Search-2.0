@@ -1,6 +1,6 @@
 mod inspect;
 pub mod storage;
-pub use inspect::{duplicates, preview};
+pub use inspect::{Content, duplicates, preview};
 mod live;
 mod mft;
 pub use mft::build_mft;

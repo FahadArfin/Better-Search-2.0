@@ -18,6 +18,10 @@ pub const NAV: [(&str, &str, &str); 9] = [
 
 thread_local! {
  static FADE:Cell<Option<(usize,Instant)>>=const{Cell::new(None)};
+ pub static SIDE:Cell<i32>=const{Cell::new(188)};
+ pub static VIDEO:Cell<bool>=const{Cell::new(false)};
+ pub static IMAGE:RefCell<Option<Content>>=const{RefCell::new(None)};
+ pub static DETAILS:RefCell<String>=const{RefCell::new(String::new())};
  pub static COMPACT:Cell<bool>=const{Cell::new(false)};
  pub static THEME:Cell<usize>=const{Cell::new(0)};
  pub static LIST:Cell<HWND>=const{Cell::new(nil())};
@@ -59,10 +63,10 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     channel(0) | channel(8) | channel(16)
 }
 pub fn left() -> i32 {
-    if COMPACT.get() { 0 } else { 188 }
+    SIDE.get()
 }
 pub fn field_left() -> i32 {
-    if COMPACT.get() { 56 } else { left() + 16 }
+    56 + left() * 148 / 188
 }
 
 // Keep visibility and geometry in a single window-manager transaction.
@@ -212,25 +216,40 @@ unsafe fn draw_face(
 
 pub fn preview_width(x: i32) -> i32 {
     if PREVIEW.get() {
-        ((x - left()) / 3).clamp(270, 450)
+        ((x - left()) * 39 / 100).clamp(285, 560)
     } else {
         0
     }
 }
 fn columns(x: i32) -> (i32, i32, i32) {
     let size = x - 94;
-    let date = if x >= 620 { size - 125 } else { size };
+    let date = if x >= 620 {
+        size - 125
+    } else if PREVIEW.get() && x >= 555 {
+        size - 103
+    } else {
+        size
+    };
     ((date * 46 / 100).max(140), date, size)
 }
 unsafe fn surface(dc: HDC, x: i32, y: i32) {
-    let [base, panel, _, muted, accent, _, line, _] = colors();
+    let [base, panel, ink, muted, _, _, line, _] = colors();
     fill(dc, rect(0, 0, x, y), base, 0);
     let l = left();
     if l > 0 {
         fill(dc, rect(0, 0, l, y), panel, 0);
         fill(dc, rect(l - 1, 0, 1, y), line, 0);
-        fill(dc, rect(16, 148, l - 32, 1), line, 0);
-        text(dc, rect(22, 157, l - 26, 30), "DRIVES", muted, 14, true);
+        text(
+            dc,
+            rect(l - 174, 10, 137, 42),
+            "Better Search 2.0",
+            ink,
+            15,
+            true,
+        );
+        fill(dc, rect(l - 172, 56, 156, 1), line, 0);
+        fill(dc, rect(l - 172, 200, 156, 1), line, 0);
+        text(dc, rect(l - 166, 209, 162, 30), "DRIVES", muted, 14, true);
         if dashboard::TAB.get() == 52 {
             text(
                 dc,
@@ -281,27 +300,70 @@ unsafe fn surface(dc: HDC, x: i32, y: i32) {
         );
     }
     if pw > 0 {
-        fill(dc, rect(x - pw - 5, 74, pw - 11, y - 112), panel, 0);
-        fill(dc, rect(x - pw - 5, 74, 1, y - 112), line, 0);
-        text(
-            dc,
-            rect(x - pw + 10, 74, pw - 48, 36),
-            "Preview",
-            accent,
-            16,
-            true,
-        );
-    }
-    fill(dc, rect(l, y - 35, x - l, 1), line, 0);
-    if x - l > 730 {
-        text(
-            dc,
-            rect(x - 404, y - 34, 400, 34),
-            "↑ ↓  Navigate      Enter  Open      Ctrl+C  Copy path",
-            muted,
-            14,
-            false,
-        );
+        let left = x - pw - 5;
+        fill(dc, rect(left, 74, pw - 11, y - 90), panel, 5);
+        fill(dc, rect(left, 74, 1, y - 90), line, 0);
+        DETAILS.with_borrow(|v| text(dc, rect(left + 17, 112, pw - 42, 25), v, muted, 14, false));
+        fill(dc, rect(left + 16, 146, pw - 43, 1), line, 0);
+        IMAGE.with_borrow(|image| {
+            if let Some(Content::Picture {
+                width,
+                height,
+                pixels,
+                caption,
+            }) = image
+            {
+                let available = if VIDEO.get() {
+                    (y - 251).clamp(45, ((pw - 40) * 9 / 16).max(45))
+                } else {
+                    (y - 214).max(1)
+                };
+                let scale = ((pw - 44) as f64 / *width as f64)
+                    .min(available as f64 / *height as f64)
+                    .min(1.);
+                let w = (*width as f64 * scale).round().max(1.) as i32;
+                let ht = (*height as f64 * scale).round().max(1.) as i32;
+                let bitmap = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: *width as i32,
+                        biHeight: -(*height as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                SetStretchBltMode(dc, HALFTONE);
+                SetBrushOrgEx(dc, 0, 0, nil());
+                StretchDIBits(
+                    dc,
+                    left + (pw - 11 - w) / 2,
+                    162,
+                    w,
+                    ht,
+                    0,
+                    0,
+                    *width as i32,
+                    *height as i32,
+                    pixels.as_ptr().cast(),
+                    &bitmap,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                if VIDEO.get() {
+                    return;
+                }
+                text(
+                    dc,
+                    rect(left + 17, 169 + ht, pw - 42, 24),
+                    caption,
+                    muted,
+                    14,
+                    false,
+                );
+            }
+        });
     }
 }
 pub unsafe fn paint(h: HWND) {
@@ -338,7 +400,7 @@ pub fn size(n: i64) -> String {
     }
     format!("{n} B")
 }
-unsafe fn date(ts: i64) -> String {
+pub unsafe fn date(ts: i64) -> String {
     use windows_sys::Win32::System::Time::FileTimeToSystemTime;
     let ticks = (ts + 11644473600) as u64 * 10000000;
     let ft = FILETIME {
@@ -430,7 +492,7 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
             mix(bg, selected, if active { 1. - amount } else { amount }),
             6,
         );
-    } else if matches!(id, 16 | 33) {
+    } else if matches!(id, 16 | 33 | 91) {
         fill(dc, r, if active || hot { accent } else { line }, 7);
         fill(
             dc,
@@ -449,16 +511,15 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
         fg
     };
     if id == 19 {
-        icon(
+        let c = if hot { accent } else { muted };
+        fill(dc, rect(9, 12, 19, 16), c, 4);
+        fill(
             dc,
-            rect(10, 0, 25, ht),
-            if COMPACT.get() {
-                "\u{e740}"
-            } else {
-                "\u{e73f}"
-            },
-            if hot { accent } else { muted },
+            rect(11, 14, 15, 12),
+            if hot { selected } else { panel },
+            2,
         );
+        fill(dc, rect(15, 13, 2, 14), c, 0);
         return;
     }
     let title = input(d.hwndItem);

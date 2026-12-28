@@ -1,9 +1,11 @@
 [package]
 name = "better-search"
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 
 [dependencies]
+zip = {version="4.6",default-features=false,features=["deflate-flate2-zlib-rs"]}
+quick-xml = "0.38"
 rusqlite = { version = "0.41", features = ["bundled","hooks","functions"] }
 anyhow = "1"
 sha2 = "0.10"
@@ -18,6 +20,6 @@ tempfile = "3"
 
 
 
-windows = { version = "0.62.2", features = ["Win32_UI_Shell","Win32_System_Com","Win32_Graphics_Dxgi"] }
+windows = { version = "0.62.2", features = ["Win32_UI_Shell","Win32_System_Com","Win32_Graphics_Dxgi","Storage_Streams","Storage_FileProperties","Data_Pdf","Graphics_Imaging","Foundation","Win32_System_WinRT","Win32_Media_MediaFoundation","Win32_System_Com_StructuredStorage","Win32_System_Variant"] }
 [build-dependencies]
 embed-resource = "3.0.12"

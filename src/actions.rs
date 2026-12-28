@@ -32,31 +32,122 @@ pub unsafe fn popup(h: HWND, anchor: HWND, items: &[String]) -> usize {
     DestroyMenu(menu);
     cmd as usize
 }
-pub unsafe fn toggle_float(h: HWND, edit: HWND, original: &mut RECT) {
-    if !ui::COMPACT.get() {
-        ShowWindow(h, SW_RESTORE);
-        GetWindowRect(h, original);
-        ui::COMPACT.set(true);
-        let mut work = RECT::default();
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
-        let x = work.left + (work.right - work.left - 830) / 2;
-        SetWindowPos(h, HWND_TOPMOST, x, work.top + 80, 830, 390, SWP_SHOWWINDOW);
-    } else {
-        ui::COMPACT.set(false);
+#[derive(Default)]
+pub struct Compact {
+    original: RECT,
+    maximized: bool,
+    motion: Option<(Instant, RECT, RECT, i32)>,
+}
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+impl Compact {
+    pub unsafe fn toggle(&mut self, h: HWND, edit: HWND) {
+        let mut from = RECT::default();
+        GetWindowRect(h, &mut from);
+        let compact = !ui::COMPACT.get();
+        ui::COMPACT.set(compact);
+        let to = if compact {
+            if self.motion.is_none() {
+                self.original = from;
+                self.maximized = IsZoomed(h) != 0;
+                if self.maximized {
+                    SendMessageW(h, WM_SETREDRAW, 0, 0);
+                    ShowWindow(h, SW_RESTORE);
+                    SetWindowPos(
+                        h,
+                        nil(),
+                        from.left,
+                        from.top,
+                        from.right - from.left,
+                        from.bottom - from.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    SendMessageW(h, WM_SETREDRAW, 1, 0);
+                }
+            }
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut monitor);
+            let work = monitor.rcWork;
+            ui::rect(
+                work.left + (work.right - work.left - 830) / 2,
+                work.top + 80,
+                830,
+                390,
+            )
+        } else {
+            self.original
+        };
         SetWindowPos(
             h,
-            HWND_NOTOPMOST,
-            original.left,
-            original.top,
-            original.right - original.left,
-            original.bottom - original.top,
-            SWP_SHOWWINDOW,
+            if compact {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            },
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
+        let mut enabled = 0i32;
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        );
+        self.motion = Some((Instant::now(), from, to, ui::left()));
+        if enabled == 0 || SetTimer(h, 7, 15, None) == 0 {
+            self.frame(h, true);
+        }
+        SetForegroundWindow(h);
+        SetFocus(edit);
+        SendMessageW(edit, EM_SETSEL, 0, -1);
     }
-    PostMessageW(h, ACTION, 10, 0);
-    SetForegroundWindow(h);
-    SetFocus(edit);
-    SendMessageW(edit, EM_SETSEL, 0, -1);
+    pub unsafe fn frame(&mut self, h: HWND, skip: bool) {
+        let Some((now, a, b, start)) = self.motion else {
+            return;
+        };
+        let t = if skip {
+            1.
+        } else {
+            ease(now.elapsed().as_secs_f32() / 0.245)
+        };
+        let lerp = |x: i32, y: i32| x + ((y - x) as f32 * t).round() as i32;
+        ui::SIDE.set(lerp(start, if ui::COMPACT.get() { 0 } else { 188 }));
+        let x = lerp(a.left, b.left);
+        let y = lerp(a.top, b.top);
+        SetWindowPos(
+            h,
+            nil(),
+            x,
+            y,
+            lerp(a.right, b.right) - x,
+            lerp(a.bottom, b.bottom) - y,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW,
+        );
+        if t >= 1. {
+            KillTimer(h, 7);
+            self.motion = None;
+            if !ui::COMPACT.get() && self.maximized {
+                ShowWindow(h, SW_MAXIMIZE);
+            }
+        }
+        PostMessageW(h, ACTION, 10, 0);
+    }
+}
+#[test]
+fn compact_timing() {
+    assert_eq!(ease(0.), 0.);
+    assert_eq!(ease(0.5), 0.5);
+    assert_eq!(ease(1.1), 1.);
+    assert!(ease(0.1) < 0.1 && ease(0.9) > 0.9);
 }
 pub unsafe fn library(
     h: HWND,

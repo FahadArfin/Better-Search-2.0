@@ -8,6 +8,7 @@ mod dashboard;
 mod icons;
 mod monitor;
 mod results;
+mod video;
 use dashboard::{STATE, TAB};
 mod ui;
 mod update;
@@ -125,7 +126,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             let dc = w as HDC;
             let [base, panel, fg, muted, _, _, _, _] = ui::colors();
             let id = GetDlgCtrlID(l as HWND);
-            let bg = if matches!(id, 1 | 8 | 11 | 18 | 31 | 32) {
+            let bg = if matches!(id, 1 | 8 | 11 | 18 | 31 | 32 | 92 | 95) {
                 panel
             } else {
                 base
@@ -145,6 +146,18 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             let cap = process_capacity(h);
             STATE.with_borrow_mut(|b| b.scroll((w & 65535) as i32, info.nTrackPos as usize, cap));
             refresh_processes(h);
+            0
+        }
+        WM_HSCROLL if l != 0 && matches!(GetDlgCtrlID(l as HWND), 93 | 94) => {
+            let id = GetDlgCtrlID(l as HWND);
+            if id == 94 || w & 65535 != TB_THUMBTRACK as usize {
+                PostMessageW(
+                    h,
+                    ACTION,
+                    id as usize,
+                    SendMessageW(l as HWND, WM_USER, 0, 0),
+                );
+            }
             0
         }
         WM_COMMAND => {
@@ -170,7 +183,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             0
         }
         WM_GETMINMAXINFO => {
-            (*(l as *mut MINMAXINFO)).ptMinTrackSize = if ui::COMPACT.get() {
+            (*(l as *mut MINMAXINFO)).ptMinTrackSize = if ui::COMPACT.get() || ui::left() < 188 {
                 POINT { x: 760, y: 390 }
             } else {
                 POINT { x: 1000, y: 730 }
@@ -201,7 +214,8 @@ enum Event {
     Progress(Stats),
     Done(Result<Stats, String>),
     Synced(Result<usize, String>),
-    Preview(usize, String),
+    Preview(usize, Content),
+    Playback(usize, Result<video::State, String>),
     Rows(usize, Result<Vec<Hit>, String>, usize),
 }
 unsafe fn fixed_drives() -> Vec<PathBuf> {
@@ -367,7 +381,42 @@ unsafe fn run() -> anyhow::Result<()> {
     );
     ShowWindow(pane, SW_HIDE);
     let mut inspecting = false;
-    let pane_title = child(31, w!("STATIC"), "", 0x80);
+    InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_BAR_CLASSES,
+    });
+    let screen = child(90, w!("STATIC"), "", 4 /* SS_BLACKRECT */);
+    let play = button(91, "Play");
+    let clock = child(92, w!("STATIC"), "", 0x280);
+    let seek = child(93, TRACKBAR_CLASSW, "", TBS_NOTICKS | WS_TABSTOP);
+    let volume = child(94, TRACKBAR_CLASSW, "", TBS_NOTICKS | WS_TABSTOP);
+    let sound = child(95, w!("STATIC"), "Vol", 0x280);
+    let mut player: Option<video::Session> = None;
+    let controls = [screen, play, clock, seek, volume, sound];
+    for ctl in controls {
+        ShowWindow(ctl, SW_HIDE);
+    }
+    SendMessageW(seek, TBM_SETRANGEMAX, 1, 1000);
+    SendMessageW(volume, TBM_SETRANGEMAX, 1, 100);
+    SendMessageW(volume, TBM_SETPOS, 1, 60);
+    let pane_title = child(31, w!("STATIC"), "", 0x80 | 0x4000 | 0x200);
+    let title_font = CreateFontW(
+        -17,
+        0,
+        0,
+        0,
+        600,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        w!("Segoe UI Variable Text"),
+    );
+    SendMessageW(pane_title, WM_SETFONT, title_font as _, 1);
     let clear = button(32, "×");
     let filter = button(33, "Filters  ▾");
     let roots: Vec<_> = (0..=drives.len().min(4))
@@ -400,12 +449,11 @@ unsafe fn run() -> anyhow::Result<()> {
             button(60 + i, &name)
         })
         .collect();
-    let mut original = RECT::default();
+    let mut compact = actions::Compact::default();
     let mut preview_seq = 0usize;
     let (preview_tx, preview_rx) = mpsc::channel::<(usize, String)>();
     let mut duplicate = None::<String>;
     let float = button(19, "Compact");
-    let info = child(5, w!("STATIC"), "", 0x4080);
     let status = child(7, w!("STATIC"), "", 0x4080);
     let list = child(
         8,
@@ -450,21 +498,6 @@ unsafe fn run() -> anyhow::Result<()> {
         SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
     );
     SendMessageW(list, LB_SETITEMHEIGHT, 0, 34);
-    let summary = |s: Stats| {
-        format!(
-            "{} indexed    /    {} skipped    /    {}",
-            s.entries,
-            s.skipped,
-            scope(&db)
-                .unwrap_or_else(|_| { "Partial test index · choose Refresh to expand".into() })
-        )
-    };
-    label(
-        info,
-        &stats(&db)
-            .map(summary)
-            .unwrap_or_else(|_| "Choose Refresh to create your local filename index.".into()),
-    );
     ShowWindow(hint, SW_HIDE);
     ShowWindow(status, SW_HIDE);
     ShowWindow(h, SW_SHOW);
@@ -472,15 +505,24 @@ unsafe fn run() -> anyhow::Result<()> {
     SetTimer(h, 1, 250, None);
     let (send, rx) = mpsc::channel();
     let preview_result = send.clone();
+    let preview_window = h as usize;
     thread::spawn(move || {
+        use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+        let initialized = RoInitialize(RO_INIT_MULTITHREADED).is_ok();
         while let Ok(mut work) = preview_rx.recv() {
+            thread::sleep(Duration::from_millis(65));
             while let Ok(new) = preview_rx.try_recv() {
                 work = new;
             }
-            let data = preview(std::path::Path::new(&work.1)).unwrap_or_else(|e| e.to_string());
+            let data = preview(std::path::Path::new(&work.1))
+                .unwrap_or_else(|e| Content::Text(format!("Preview unavailable\r\n\r\n{e}")));
             if preview_result.send(Event::Preview(work.0, data)).is_err() {
                 break;
             }
+            PostMessageW(preview_window as HWND, WM_TIMER, 1, 0);
+        }
+        if initialized {
+            RoUninitialize();
         }
     });
 
@@ -560,6 +602,14 @@ unsafe fn run() -> anyhow::Result<()> {
                 if TAB.get() != id {
                     ui::start_tab_fade(h, TAB.get());
                     TAB.set(id);
+                    if id != 50 {
+                        player = None;
+                        ui::VIDEO.set(false);
+                        ui::IMAGE.set(None);
+                        preview_seq += 1;
+                    } else if inspecting {
+                        PostMessageW(h, ACTION, 40, 0);
+                    }
                     if id == 50 {
                         let q = scoped(&input(edit), &drive_scope).to_ascii_lowercase();
                         let drive = q
@@ -673,7 +723,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     if let Some(flag) = &cancel {
                         flag.store(true, Ordering::Relaxed);
                         closing = true;
-                        label(info, "Stopping indexer…");
+                        label(status, "Stopping indexer…");
                     } else {
                         break;
                     }
@@ -691,17 +741,10 @@ unsafe fn run() -> anyhow::Result<()> {
                     let expanded = l > 0;
                     let mut layout = ui::Layout::default();
                     for (i, tab) in tabs.iter().enumerate() {
-                        layout.place(
-                            *tab,
-                            10,
-                            12 + i as i32 * 43,
-                            if i == 0 { 127 } else { 167 },
-                            41,
-                            expanded,
-                        );
+                        layout.place(*tab, l - 178, 64 + i as i32 * 43, 167, 41, expanded);
                     }
                     for (i, n) in roots.iter().enumerate() {
-                        layout.place(*n, 10, 191 + i as i32 * 36, 167, 35, expanded);
+                        layout.place(*n, l - 178, 243 + i as i32 * 36, 167, 35, expanded);
                     }
                     layout.place(process_search, x - 349, 257, 303, 28, TAB.get() == 52);
                     layout.place(
@@ -714,14 +757,32 @@ unsafe fn run() -> anyhow::Result<()> {
                     );
                     layout.place(
                         updater,
-                        10,
+                        l - 178,
                         y - if TAB.get() == 51 { 46 } else { 73 },
                         166,
                         32,
                         expanded,
                     );
-                    layout.place(float, if expanded { 140 } else { 12 }, 16, 37, 41, true);
+                    layout.place(
+                        float,
+                        10 + l * 135 / 188,
+                        10 + (188 - l) * 8 / 188,
+                        37,
+                        41,
+                        true,
+                    );
                     let pw = ui::preview_width(x);
+                    let video = search && inspecting && ui::VIDEO.get();
+                    let vx = x - pw + 10;
+                    let vw = pw - 40;
+                    let vh = (y - 251).clamp(45, (vw * 9 / 16).max(45));
+                    let vy = 162 + vh + 6;
+                    layout.place(screen, vx, 162, vw, vh, video && player.is_some());
+                    layout.place(play, vx, vy + 24, 60, 32, video);
+                    layout.place(clock, vx + 66, vy + 24, vw - 177, 32, video);
+                    layout.place(seek, vx, vy, vw, 22, video);
+                    layout.place(sound, vx + vw - 107, vy + 24, 29, 32, video);
+                    layout.place(volume, vx + vw - 77, vy + 28, 77, 24, video);
                     let width = x - l - 32 - pw;
                     let field = ui::field_left();
                     for (ctrl, a, b, w, ht) in [
@@ -729,17 +790,17 @@ unsafe fn run() -> anyhow::Result<()> {
                         (clear, x - 258, 22, 35, 32),
                         (filter, x - 209, 18, 91, 40),
                         (preview_btn, x - 110, 18, 94, 40),
-                        (list, l + 16, 108, width, y - 146),
+                        (list, l + 16, 108, width, y - 124),
                         (hint, l + 28, 114, width - 35, 48),
-                        (pane_title, x - pw + 10, 111, pw - 40, 47),
-                        (pane, x - pw + 10, 164, pw - 36, y - 214),
-                        (info, l + 16, y - 26, x - l - 432, 24),
+                        (pane_title, x - pw + 12, 88, pw - 44, 24),
+                        (pane, x - pw + 12, 162, pw - 42, y - 192),
                         (status, x - 406, y - 32, 390, 29),
-                        (scan, 10, y - 106, 166, 32),
-                        (tools, 10, y - 40, 166, 32),
+                        (scan, l - 178, y - 106, 166, 32),
+                        (tools, l - 178, y - 40, 166, 32),
                     ] {
                         let visible = search
                             && (![pane, pane_title].contains(&ctrl) || inspecting)
+                            && (ctrl != pane || (!video && ui::IMAGE.with_borrow(Option::is_none)))
                             && (ctrl != hint
                                 || (!input(hint).is_empty()
                                     && HITS.with_borrow(|hits| hits.count == 0)))
@@ -752,6 +813,9 @@ unsafe fn run() -> anyhow::Result<()> {
                         label(float, title)
                     }
                     layout.apply();
+                    if let Some(session) = &player {
+                        session.send(video::Command::Resize);
+                    }
                     if TAB.get() == 52 {
                         refresh_processes(h);
                     }
@@ -767,8 +831,36 @@ unsafe fn run() -> anyhow::Result<()> {
                         RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE,
                     );
                 }
+                91 if ui::VIDEO.get() && inspecting && TAB.get() == 50 => {
+                    if let Some(session) = &player {
+                        session.send(video::Command::Toggle);
+                    } else if let Some(path) = selected(list) {
+                        label(play, "Wait");
+                        EnableWindow(play, 0);
+                        let level = SendMessageW(volume, WM_USER, 0, 0) as u32;
+                        player = Some(video::Session::start(
+                            path,
+                            preview_seq,
+                            screen,
+                            h,
+                            send.clone(),
+                            level,
+                        ));
+                        ui::IMAGE.set(None);
+                        PostMessageW(h, ACTION, 10, 0);
+                    }
+                }
+                93 | 94 => {
+                    if let Some(session) = &player {
+                        session.send(if msg.wParam == 93 {
+                            video::Command::Seek(msg.lParam as u32)
+                        } else {
+                            video::Command::Volume(msg.lParam as u32)
+                        });
+                    }
+                }
                 19 => {
-                    actions::toggle_float(h, edit, &mut original);
+                    compact.toggle(h, edit);
                 }
                 13 => {
                     let items = [
@@ -904,30 +996,43 @@ unsafe fn run() -> anyhow::Result<()> {
                         }
                         PostMessageW(h, ACTION, 10, 0);
                     }
+                    player = None;
+                    if ui::VIDEO.replace(false) {
+                        for ctl in controls {
+                            ShowWindow(ctl, SW_HIDE);
+                        }
+                    }
                     preview_seq += 1;
+                    ui::IMAGE.set(None);
+                    ui::DETAILS.set(String::new());
+                    InvalidateRect(h, nil(), 0);
                     if inspecting {
                         label(pane_title, "");
-                        label(pane, "Select a file to preview up to 8 KiB.");
+                        label(pane, "Select a file to preview.");
+                        if TAB.get() == 50 {
+                            ShowWindow(pane, SW_SHOWNA);
+                        }
                         let idx = SendMessageW(list, LB_GETCURSEL, 0, 0);
                         HITS.with_borrow(|v| {
                             if let Some(hit) = v.get(idx as usize) {
-                                label(
-                                    pane_title,
-                                    &format!(
-                                        "{}\r\n{}",
-                                        hit.path.rsplit('\\').next().unwrap_or(""),
-                                        if hit.folder {
-                                            "Folder".into()
-                                        } else {
-                                            ui::size(hit.bytes)
-                                        }
-                                    ),
-                                );
+                                label(pane_title, hit.path.rsplit('\\').next().unwrap_or(""));
+                                ui::DETAILS.set(format!(
+                                    "Modified {}    ·    {}",
+                                    ui::date(hit.modified),
+                                    if hit.folder {
+                                        "Folder".into()
+                                    } else {
+                                        ui::size(hit.bytes)
+                                    }
+                                ));
+                                if hit.folder {
+                                    label(pane, "Folder");
+                                } else {
+                                    label(pane, "Loading…");
+                                    let _ = preview_tx.send((preview_seq, hit.path.clone()));
+                                }
                             }
                         });
-                        if let Some(p) = selected(list) {
-                            let _ = preview_tx.send((preview_seq, p));
-                        }
                     }
                 }
                 17 => {
@@ -1092,7 +1197,16 @@ unsafe fn run() -> anyhow::Result<()> {
                     ShowWindow(hint, SW_HIDE);
                     label(hint, "");
                     label(status, "");
+                    player = None;
+                    if ui::VIDEO.replace(false) {
+                        for ctl in controls {
+                            ShowWindow(ctl, SW_HIDE);
+                        }
+                    }
                     preview_seq += 1;
+                    ui::IMAGE.set(None);
+                    ui::DETAILS.set(String::new());
+                    InvalidateRect(h, nil(), 0);
                     label(pane_title, "");
                     label(pane, "");
                     if !current_query.is_empty() {
@@ -1111,11 +1225,11 @@ unsafe fn run() -> anyhow::Result<()> {
                 2 => {
                     if let Some(flag) = &cancel {
                         flag.store(true, Ordering::Relaxed);
-                        label(info, "Cancelling…");
+                        label(status, "Cancelling…");
                         continue;
                     }
                     if syncing {
-                        label(info, "Finishing journal updates. Retry in a moment.");
+                        label(status, "Finishing journal updates. Retry in a moment.");
                         continue;
                     }
                     let roots = drives.clone();
@@ -1134,7 +1248,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     let flag = Arc::new(AtomicBool::new(false));
                     cancel = Some(flag.clone());
                     label(scan, "Cancel scan");
-                    label(info, "Starting scan…");
+                    label(status, "Starting scan…");
                     let tx = send.clone();
                     let path = db.clone();
                     thread::spawn(move || {
@@ -1196,6 +1310,10 @@ unsafe fn run() -> anyhow::Result<()> {
                 }
                 _ => (),
             }
+            continue;
+        }
+        if msg.message == WM_TIMER && msg.wParam == 7 {
+            compact.frame(h, false);
             continue;
         }
         if msg.message == WM_TIMER && msg.wParam == 6 {
@@ -1367,7 +1485,56 @@ unsafe fn run() -> anyhow::Result<()> {
                         InvalidateRect(h, nil(), 0);
                     }
 
-                    Event::Preview(seq, data) if seq == preview_seq => label(pane, &data),
+                    Event::Playback(seq, state) if seq == preview_seq && player.is_some() => {
+                        match state {
+                            Ok(state) => {
+                                let title = if state.playing { "Pause" } else { "Play" };
+                                if input(play) != title {
+                                    label(play, title);
+                                }
+                                EnableWindow(play, 1);
+                                EnableWindow(seek, 1);
+                                if GetCapture() != seek {
+                                    SendMessageW(seek, TBM_SETPOS, 1, state.position as isize);
+                                }
+                                if input(clock) != state.time {
+                                    label(clock, &state.time);
+                                }
+                            }
+                            Err(err) => {
+                                player = None;
+                                ui::VIDEO.set(false);
+                                label(pane, &err);
+                                PostMessageW(h, ACTION, 10, 0);
+                            }
+                        }
+                    }
+                    Event::Preview(seq, data)
+                        if seq == preview_seq && inspecting && TAB.get() == 50 =>
+                    {
+                        match data {
+                            Content::Video(poster) => {
+                                ui::VIDEO.set(true);
+                                ui::IMAGE.set(poster.map(|p| *p));
+                                label(play, "Play");
+                                EnableWindow(play, 1);
+                                EnableWindow(seek, 0);
+                                SendMessageW(seek, TBM_SETPOS, 1, 0);
+                                label(clock, "");
+                                PostMessageW(h, ACTION, 10, 0);
+                            }
+                            Content::Text(text) => {
+                                label(pane, &text);
+                                SendMessageW(pane, EM_SETSEL, 0, 0);
+                                SendMessageW(pane, EM_SCROLLCARET, 0, 0);
+                            }
+                            picture => {
+                                ui::IMAGE.set(Some(picture));
+                                ShowWindow(pane, SW_HIDE);
+                            }
+                        }
+                        InvalidateRect(h, nil(), 0);
+                    }
                     Event::Synced(result) => {
                         syncing = false;
                         if closing {
@@ -1378,9 +1545,6 @@ unsafe fn run() -> anyhow::Result<()> {
                         if cancel.is_none() {
                             match result {
                                 Ok(n) => {
-                                    if let Ok(s) = stats(&db) {
-                                        label(info, &format!("Live   •   {}", summary(s)));
-                                    }
                                     if n > 0 && TAB.get() == 51 {
                                         STATE.with_borrow_mut(|b| {
                                             if !b.loading {
@@ -1404,12 +1568,12 @@ unsafe fn run() -> anyhow::Result<()> {
                                         request.send((generation, current_query.clone(), 0))?;
                                     }
                                 }
-                                Err(e) => label(info, &format!("Updates paused   •   {e}")),
+                                Err(e) => label(status, &format!("Updates paused   •   {e}")),
                             }
                         }
                     }
                     Event::Progress(s) => label(
-                        info,
+                        status,
                         &format!(
                             "Scanning   ·   {} entries   ·   {} skipped",
                             s.entries, s.skipped
@@ -1423,10 +1587,13 @@ unsafe fn run() -> anyhow::Result<()> {
                         }
                         match res {
                             Ok(s) => {
-                                label(info, &summary(s));
+                                label(
+                                    status,
+                                    &format!("{} indexed · {} skipped", s.entries, s.skipped),
+                                );
                                 PostMessageW(h, ACTION, 1, 0);
                             }
-                            Err(e) => label(info, &e),
+                            Err(e) => label(status, &e),
                         }
                     }
                     Event::Rows(id, res, base) if id == generation => {
@@ -1688,9 +1855,11 @@ unsafe fn run() -> anyhow::Result<()> {
             DispatchMessageW(&msg);
         }
     }
+    drop(player);
     watch.fetch_add(1, Ordering::Relaxed);
     UnregisterHotKey(h, 1);
     DestroyWindow(h);
+    DeleteObject(title_font);
     DeleteObject(font);
     Ok(())
 }
