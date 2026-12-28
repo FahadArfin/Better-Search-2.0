@@ -21,7 +21,11 @@ pub struct Stats {
     pub skipped: i64,
 }
 fn lock(db: &Path) -> Result<fs::File> {
-    let f = fs::File::create(db.with_extension("lock"))?;
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(db.with_extension("lock"))?;
     f.try_lock().map_err(|_| anyhow::anyhow!("Index busy"))?;
     Ok(f)
 }
@@ -183,8 +187,19 @@ pub const PAGE: usize = 200;
 mod query;
 pub use query::{Hit, query, search};
 
+// Use exactly the same expression in CREATE INDEX and WHERE so SQLite
+// can seek common extensions, including single-letter ones such as C and H.
+const SUFFIX: &str = "CASE
+ WHEN substr(name,-2,1)='.' THEN lower(substr(name,-1))
+ WHEN substr(name,-3,1)='.' THEN lower(substr(name,-2))
+ WHEN substr(name,-4,1)='.' THEN lower(substr(name,-3))
+ WHEN substr(name,-5,1)='.' THEN lower(substr(name,-4))
+ WHEN substr(name,-6,1)='.' THEN lower(substr(name,-5))
+ END";
 fn sort_indexes(c: &Connection, mut keep_going: impl FnMut() -> bool) -> Result<()> {
+    let suffix = format!("CREATE INDEX IF NOT EXISTS suffix ON items({SUFFIX}) WHERE kind=0");
     for ddl in [
+        &suffix[..],
         "CREATE INDEX IF NOT EXISTS newest ON items(modified DESC,id)",
         "CREATE INDEX IF NOT EXISTS largest ON items(size DESC,id)",
         "CREATE INDEX IF NOT EXISTS alphabetical ON items(name COLLATE NOCASE,id)",

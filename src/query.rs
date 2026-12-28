@@ -49,6 +49,7 @@ pub fn query(
     let mut predicates = Vec::<String>::new();
     let mut args = Vec::<Value>::new();
     let mut fts = Vec::new();
+    let mut suffix_matches = Vec::new();
     let mut order = "";
     let mut drive = false;
     for token in q.split_whitespace() {
@@ -76,6 +77,24 @@ pub fn query(
                     .map(|e| format!(".{}", e.trim_start_matches('.')))
                     .collect();
                 ensure!(exts.len() <= 24, "Use up to 24 extensions");
+                if exts.iter().all(|e| {
+                    (2..=6).contains(&e.len()) && e[1..].bytes().all(|b| b.is_ascii_alphanumeric())
+                }) {
+                    if exts.iter().all(|e| e.len() >= 3) {
+                        suffix_matches.push(format!(
+                            "({})",
+                            exts.iter()
+                                .map(|e| phrase(e))
+                                .collect::<Vec<_>>()
+                                .join(" OR ")
+                        ));
+                    }
+                    let marks = vec!["?"; exts.len()].join(",");
+                    let suffix = SUFFIX.replace("substr(name", "substr(i.name");
+                    predicates.push(format!("i.kind=0 AND ({suffix}) IN ({marks})"));
+                    args.extend(exts.iter().map(|e| Value::Text(e[1..].into())));
+                    continue;
+                }
                 if exts.iter().all(|e| e.chars().count() >= 3) {
                     fts.push(format!(
                         "({})",
@@ -131,6 +150,7 @@ pub fn query(
     let text = terms.join(" ");
     if text.chars().count() >= 3 {
         fts.push(phrase(&text));
+        fts.extend(suffix_matches);
     } else if !text.is_empty() {
         predicates.push("instr(lower(i.name),lower(?))>0".into());
         args.push(text.into());
@@ -188,6 +208,33 @@ mod tests {
             assert_eq!(search(&db, q, 0)?.len(), 1, "{q}");
         }
         assert!(query(&db, "min:1z", 0, None).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+    #[test]
+    fn code_and_sort() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("src");
+        fs::create_dir(&root)?;
+        for (name, size) in [
+            ("module.C", 3),
+            ("alpha.h", 20),
+            ("module.rs", 9),
+            ("module.c.txt", 19),
+        ] {
+            fs::write(root.join(name), vec![0; size])?;
+        }
+        let db = tmp.path().join("index");
+        build(&db, &[root], |_| true)?;
+        let hits = query(&db, "type:code sort:size", 0, None)?;
+        assert_eq!(hits.iter().map(|h| h.bytes).collect::<Vec<_>>(), [20, 9, 3]);
+        assert_eq!(search(&db, "module ext:rs", 0)?.len(), 1);
+        assert_eq!(search(&db, "module type:code", 0)?.len(), 2);
+        assert_eq!(search(&db, "module ext:c", 0)?.len(), 1);
         Ok(())
     }
 }

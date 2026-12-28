@@ -6,7 +6,7 @@ jobs:
   verify:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustc --version --verbose
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings

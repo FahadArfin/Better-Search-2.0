@@ -235,13 +235,14 @@ unsafe fn run() -> anyhow::Result<()> {
     ShowWindow(hint, SW_HIDE);
     ShowWindow(h, SW_SHOW);
     SetFocus(edit);
-    SetTimer(h, 1, 50, None);
+    SetTimer(h, 1, 250, None);
     let (send, rx) = mpsc::channel();
     let (request, queries) = mpsc::channel::<(usize, String, usize)>();
     let out = send.clone();
     let latest = Arc::new(AtomicUsize::new(0));
     let current = latest.clone();
     let path = db.clone();
+    let target = h as usize;
     thread::spawn(move || {
         while let Ok(mut job) = queries.recv() {
             while let Ok(new) = queries.try_recv() {
@@ -256,6 +257,7 @@ unsafe fn run() -> anyhow::Result<()> {
             {
                 break;
             }
+            PostMessageW(target as HWND, WM_TIMER, 1, 0);
         }
     });
     let mut cancel = None::<Arc<AtomicBool>>;
@@ -321,7 +323,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     MessageBoxW(
                         h,
                         w!(
-                            "Combine a name with filters separated by spaces.\n\next:pdf,docx    •    type:folder    •    drive:E\npath:downloads    •    days:7    •    min:5mb    •    max:2gb\nsort:new    •    sort:name    •    sort:size\n\nExample    invoice ext:pdf days:90\n\nCtrl+F focuses search. Esc clears it. Enter reveals the selected item.\nSorting broad results can take longer."
+                            "Combine a name with filters separated by spaces.\n\next:pdf,docx    •    type:folder    •    drive:E\npath:downloads    •    days:7    •    min:5mb    •    max:2gb\nsort:new    •    sort:name    •    sort:size\n\nExample    invoice ext:pdf days:90\n\nCtrl+F focuses search. Esc clears it. Enter shows the item. Ctrl+C copies a selected path.\nSorting broad results can take longer."
                         ),
                         w!("Filter guide"),
                         MB_OK,
@@ -338,8 +340,9 @@ unsafe fn run() -> anyhow::Result<()> {
                     pending = true;
                     due = Some(
                         Instant::now()
-                            + Duration::from_millis(if msg.wParam == 1 { 120 } else { 0 }),
+                            + Duration::from_millis(if msg.wParam == 1 { 45 } else { 0 }),
                     );
+                    SetTimer(h, 2, 50, None);
                     EnableWindow(prev, 0);
                     EnableWindow(next, 0);
                 }
@@ -422,6 +425,7 @@ unsafe fn run() -> anyhow::Result<()> {
 
             if due.is_some_and(|t| Instant::now() >= t) {
                 due = None;
+                KillTimer(h, 2);
                 if db.exists() {
                     label(status, "Searching…");
                     request.send((
@@ -584,6 +588,34 @@ unsafe fn run() -> anyhow::Result<()> {
                 VK_DOWN if msg.hwnd == edit => {
                     SetFocus(list);
                     SendMessageW(list, LB_SETCURSEL, 0, 0);
+                    continue;
+                }
+                67 if msg.hwnd == list && GetKeyState(VK_CONTROL as i32) < 0 => {
+                    let idx = SendMessageW(list, LB_GETCURSEL, 0, 0);
+                    if let Some(p) =
+                        HITS.with_borrow(|v| v.get(idx as usize).map(|a| a.path.clone()))
+                    {
+                        let helper = CreateWindowExW(
+                            0,
+                            w!("EDIT"),
+                            wide(&p).as_ptr(),
+                            WS_CHILD | ES_AUTOHSCROLL as u32,
+                            0,
+                            0,
+                            1,
+                            1,
+                            h,
+                            nil(),
+                            instance,
+                            nil(),
+                        );
+                        if !helper.is_null() {
+                            SendMessageW(helper, EM_SETSEL, 0, -1);
+                            SendMessageW(helper, WM_COPY, 0, 0);
+                            DestroyWindow(helper);
+                            label(status, "Path copied");
+                        }
+                    }
                     continue;
                 }
                 VK_RETURN if msg.hwnd == list => {
