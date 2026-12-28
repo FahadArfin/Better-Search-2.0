@@ -35,21 +35,29 @@ let readings = []
 function showMemory(metric) {
   const resident = metric === 'working'
   const fallback = resident ? [41.5, 838.5, 4.5] : [15.8, 872.7, 4.0]
-  document.querySelectorAll('#memory .track b').forEach((bar, i) => {
+  const ranges = document.querySelector('#ranges')
+  ranges.replaceChildren()
+  const values = fallback.map((value, i) => {
     const data = readings.map(row => row[2 * i + (resident ? 1 : 2)] / 1048576).sort((a, b) => a - b)
-    const median = data.length ? (data[29] + data[30]) / 2 : fallback[i]
-    bar.style.width = median / 9 + '%'
-    bar.parentElement.previousElementSibling.querySelector('strong').textContent = median.toFixed(1) + ' MiB'
-    if (data.length) {
-      const range = bar.parentElement.querySelector('.range') || document.createElement('small')
-      range.className = 'range'
-      range.textContent = 'Range  ' + data[0].toFixed(2) + '–' + data.at(-1).toFixed(2) + ' MiB'
-      bar.parentElement.append(range)
-    }
+    if (!data.length) return value
+    const range = document.createElement('small')
+    const label = ['Better Search', 'Everything', 'Everything service'][i]
+    range.textContent = `${label} · ${data[0].toFixed(2)}–${data.at(-1).toFixed(2)} MiB`
+    ranges.append(range)
+    return (data[29] + data[30]) / 2
   })
+  document.querySelectorAll('#memory .track b').forEach((bar, i) => {
+    bar.style.width = values[i] / 9 + '%'
+    bar.parentElement.previousElementSibling.querySelector('strong').textContent = values[i].toFixed(1) + ' MiB'
+  })
+  const title = document.querySelector('#memory h2')
+  title.querySelector('span').textContent = Math.round(100 * (1 - values[0] / values[1])) + '%'
+  title.lastChild.textContent = resident ? ' less RAM' : ' fewer private bytes'
+  document.querySelector('#scope').textContent = resident ? 'Median working set over 60 seconds.' : 'Median private committed memory over 60 seconds.'
+  document.querySelector('#service').textContent = `Everything service measured separately at ${values[2].toFixed(1)} MiB.`
   document.querySelector('#note').textContent = resident
-    ? 'Median resident memory, including shared pages. Scale 0–900 MiB.'
-    : 'Median private committed memory, including pages that may be on disk. Scale 0–900 MiB.'
+    ? 'Working set includes shared pages. Scale 0–900 MiB.'
+    : 'Private bytes include committed pages that may be on disk. Scale 0–900 MiB.'
 }
 selector('metric', showMemory)
 fetch('benchmarks/samples.csv').then(response => response.text()).then(text => {
@@ -79,10 +87,23 @@ async function loadTimings() {
     table.replaceChildren()
     document.querySelector('#summary').textContent =
       `Across ${rows.length} runs per app, the median was ${median(rows, 'bs').toFixed(2)} ms for Better Search and ${median(rows, 'es').toFixed(2)} ms for Everything.`
-    for (const query of [...new Set(rows.map(s => s.query))].sort()) {
+    const queries = [...new Set(rows.map(s => s.query))].sort()
+    const strip = document.querySelector('#strip')
+    strip.replaceChildren()
+    let savings = 0
+    let wins = 0
+    const losses = []
+    for (const query of queries) {
       const group = rows.filter(s => s.query === query)
       const bs = median(group, 'bs')
       const es = median(group, 'es')
+      savings += 1 - bs / es
+      if (bs < es) wins++
+      if (bs > es) losses.push(query)
+      const mark = document.createElement('span')
+      mark.className = bs < es ? 'win' : 'loss'
+      mark.title = query + ' · ' + bs.toFixed(2) + ' vs ' + es.toFixed(2) + ' ms'
+      strip.append(mark)
       const row = table.insertRow()
       row.insertCell().textContent = query
       for (const value of [bs, es]) {
@@ -93,6 +114,13 @@ async function loadTimings() {
       const { bsRows, esRows } = group[0]
       row.insertCell().textContent = bsRows === esRows ? bsRows : bsRows + '/' + esRows
     }
+    document.querySelector('#speed h2 span').textContent = Math.round(100 * savings / queries.length) + '%'
+    document.querySelector('#wins b').textContent = wins + ' of ' + queries.length
+    document.querySelector('#exception').textContent = losses.length
+      ? 'Everything was faster for “' + losses.join('”, “') + '”.'
+      : 'Default order can return different files in each app.'
+    document.querySelector('#times caption').textContent =
+      (order === 'name' ? 'Name A–Z' : 'Default order') + ' · Median command time in ms · Lower is faster'
   }
   selector('order', render)
   render('name')

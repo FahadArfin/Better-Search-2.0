@@ -8,8 +8,8 @@
 <meta name="theme-color" content="#080e16">
 <meta property="og:image" content="https://fahadarfin.github.io/Better-Search-2.0/assets/search.png">
 <link rel="icon" href="assets/better-search.ico">
-<link rel="stylesheet" href="style.css?v=0.4.19">
-<script defer src="site.js?v=0.4.19"></script>
+<link rel="stylesheet" href="style.css?v=0.4.19b">
+<script defer src="site.js?v=0.4.19b"></script>
 </head>
 <body>
 <header>
@@ -40,12 +40,12 @@
 <figcaption aria-live="polite">Filter by extension, size or date. Press F3 to preview the selected file.</figcaption>
 </figure>
 </section>
-<section id="memory">
-<div class="eyebrow">Field test &nbsp; / &nbsp; Windows 11</div>
-<h2>How much memory?</h2>
-<p>We sampled both apps once a second for a minute on one Windows 11 PC. Better Search had 7.43 million entries across two drives.</p>
-<div class="chart">
-<div class="stamp">28 DEC 2026  /  60 SAMPLES  /  MEDIAN</div>
+<section class="bench" aria-label="Benchmarks">
+<div class="eyebrow">Better Search vs Everything &nbsp; / &nbsp; Windows 11</div>
+<div class="comparisons">
+<article class="chart" id="memory">
+<h2 aria-live="polite"><span>95%</span> less RAM</h2>
+<p id="scope">Median working set over 60 seconds.</p>
 <div class="switch" role="group" aria-label="Memory metric">
 <button aria-pressed="true" data-metric="working">Working set</button>
 <button aria-pressed="false" data-metric="private">Private bytes</button>
@@ -55,23 +55,39 @@
 <div class="track"><b style="width:4.61%"></b></div>
 <div class="line">Everything 1.4.1.1022 <strong>838.5 MiB</strong></div>
 <div class="track"><b style="width:93.17%"></b></div>
-<div class="line">Everything service <strong>4.5 MiB</strong></div>
-<div class="track"><b style="width:0.5%"></b></div>
-<small id="note">Median resident memory, including shared pages. Scale 0–900 MiB.</small>
 </div>
-</div>
-<p class="fine">Better Search was on System. Everything was in the background. Uptime and index coverage may differ. Windows can cache files outside these processes. These readings describe one session.</p>
-<div class="links"><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/docs/benchmarks/README.md">Read the method ↗</a><a href="benchmarks/samples.csv" download>Raw CSV ↓</a><a href="benchmarks/measure.ps1" download>PowerShell sampler ↓</a><a href="#speed">Search speed ↓</a></div>
-</section>
-<section id="speed">
-<div class="eyebrow">Field test &nbsp; / &nbsp; Windows 11</div>
-<h2>How fast is a search?</h2>
-<p>We ran the same 12 filename queries on C: and E: with Better Search 0.4.17 and Everything 1.4.1.1022. Each command returned up to 200 paths.</p>
-<div class="chart">
+<small id="service">Everything service measured separately at 4.5 MiB.</small>
+</article>
+<article class="chart" id="speed">
+<h2 aria-live="polite"><span>68%</span> less search time</h2>
+<p>Average time saved across 12 command-line queries.</p>
 <div class="switch" role="group" aria-label="Search order">
 <button data-order="name" aria-pressed="true">Name A–Z</button>
 <button data-order="default" aria-pressed="false">Default order</button>
 </div>
+<div aria-live="polite">
+<div id="wins">Faster in <b>11 of 12</b> searches</div>
+<div id="strip" aria-hidden="true"></div>
+<small id="exception">Everything was faster for “config”.</small>
+</div>
+<small>10 runs per query on C: and E: · Up to 200 paths</small>
+</article>
+</div>
+<details>
+<summary>View all 12 results, test setup and raw data</summary>
+<div class="comparisons">
+<div>
+<h3>Memory test</h3>
+<div class="stamp">28 DEC 2026  /  60 SAMPLES  /  MEDIAN</div>
+<p class="fine">We sampled both apps once a second on one Windows 11 PC. Better Search indexed 7.43 million entries across two drives. The comparison excludes the separate Everything service.</p>
+<p id="note" class="fine">Working set includes shared pages. Scale 0–900 MiB.</p>
+<div id="ranges"></div>
+<p class="fine">Better Search was on System. Everything was in the background. Uptime and index coverage may differ. Windows can cache files outside these processes. These readings describe one session.</p>
+<div class="links"><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/docs/benchmarks/README.md">Read the method ↗</a><a href="benchmarks/samples.csv" download>Raw CSV ↓</a><a href="benchmarks/measure.ps1" download>PowerShell sampler ↓</a></div>
+</div>
+<div>
+<h3>Search test</h3>
+<p class="fine">We compared Better Search 0.4.17 with Everything 1.4.1.1022. For each query we divided the difference in median times by Everything’s median. The headline averages all 12 percentages, including any losses.</p>
 <p class="fine" id="summary" aria-live="polite">See the raw timings below.</p>
 <table id="times">
 <caption>Median command time in milliseconds · Lower is faster</caption>
@@ -79,9 +95,11 @@
 <tbody></tbody>
 </table>
 <small>Rows show returned paths, capped at 200. When counts differ, Better Search appears first. Default order can return different files. Name A–Z requests alphabetical order in both apps.</small>
-</div>
 <p class="fine">These warm command-line timings include process startup, result output and ES communication with Everything. Desktop typing and rendering are outside the test. The indexes held 7.43 and 7.58 million entries respectively.</p>
-<div class="links"><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/docs/benchmarks/search.md">Read the method ↗</a><a href="benchmarks/search.csv" download>Raw CSV ↓</a><a href="#memory">Compare RAM ↓</a></div>
+<div class="links"><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/docs/benchmarks/search.md">Read the method ↗</a><a href="benchmarks/search.csv" download>Raw CSV ↓</a></div>
+</div>
+</div>
+</details>
 </section>
 <section class="start">
 <div class="eyebrow">Quick start</div>
