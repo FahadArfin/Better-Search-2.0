@@ -524,6 +524,9 @@ unsafe fn run() -> anyhow::Result<()> {
             }
             if msg.wParam == 53 {
                 let pt = board_point(msg.lParam);
+                if TAB.get() == 51 && poll < Instant::now() + Duration::from_millis(900) {
+                    poll = Instant::now() + Duration::from_millis(900);
+                }
                 if let Some(path) = STATE.with_borrow_mut(|b| b.hit(&db, &send, pt))
                     && let Err(e) = actions::reveal(&path)
                 {
@@ -1045,11 +1048,34 @@ unsafe fn run() -> anyhow::Result<()> {
             }
             continue;
         }
+        if msg.message == WM_TIMER && msg.wParam == 3 {
+            let running = STATE.with_borrow_mut(|b| {
+                if b.motion.is_some_and(|t| t.elapsed().as_millis() < 190) {
+                    true
+                } else {
+                    b.motion = None;
+                    false
+                }
+            });
+            if !running {
+                KillTimer(h, 3);
+            }
+            if TAB.get() == 51 {
+                InvalidateRect(h, nil(), 0);
+            }
+            continue;
+        }
         if msg.message == WM_TIMER {
             if TAB.get() == 52 && STATE.with_borrow_mut(|b| b.icons.collect()) {
                 InvalidateRect(h, nil(), 0);
             }
-            if !closing && !syncing && cancel.is_none() && db.exists() && Instant::now() >= poll {
+            if !closing
+                && !syncing
+                && cancel.is_none()
+                && db.exists()
+                && Instant::now() >= poll
+                && (TAB.get() != 51 || !STATE.with_borrow(|b| b.loading))
+            {
                 syncing = true;
                 let out = send.clone();
                 let path = db.clone();
@@ -1105,6 +1131,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     Event::Storage(epoch, result) if TAB.get() == 51 => {
                         STATE.with_borrow_mut(|b| {
                             if epoch == b.epoch {
+                                b.loading = false;
                                 match result {
                                     Ok(folder) => {
                                         ui::DRIVE.set(60);
@@ -1117,8 +1144,20 @@ unsafe fn run() -> anyhow::Result<()> {
                                             InvalidateRect(*n, nil(), 0);
                                         }
                                         b.hover(POINT { x: -1, y: -1 });
-                                        b.folder = folder;
-                                        b.error.clear();
+                                        if b.folder.path != folder.path {
+                                            let mut enabled = 1i32;
+                                            SystemParametersInfoW(
+                                                SPI_GETCLIENTAREAANIMATION,
+                                                0,
+                                                (&mut enabled as *mut i32).cast(),
+                                                0,
+                                            );
+                                            if enabled != 0 {
+                                                b.motion = Some(Instant::now());
+                                                SetTimer(h, 3, 20, None);
+                                            }
+                                        }
+                                        b.finish(folder);
                                     }
                                     Err(e) => b.error = e,
                                 }
@@ -1142,7 +1181,11 @@ unsafe fn run() -> anyhow::Result<()> {
                                         label(info, &format!("Live   •   {}", summary(s)));
                                     }
                                     if n > 0 && TAB.get() == 51 {
-                                        STATE.with_borrow_mut(|b| b.load(db.clone(), send.clone()));
+                                        STATE.with_borrow_mut(|b| {
+                                            if !b.loading {
+                                                b.load(db.clone(), send.clone())
+                                            }
+                                        });
                                     }
                                     if n > 0
                                         && TAB.get() == 50
@@ -1290,6 +1333,10 @@ unsafe fn run() -> anyhow::Result<()> {
         }
         if msg.message == WM_SYSKEYDOWN && msg.hwnd == list && msg.wParam == VK_RETURN as usize {
             PostMessageW(h, ACTION, 47, 0);
+            continue;
+        }
+        if msg.message == WM_KEYDOWN && TAB.get() == 51 && msg.wParam == VK_BACK as usize {
+            STATE.with_borrow_mut(|b| b.back(&db, &send));
             continue;
         }
         if msg.message == WM_KEYDOWN

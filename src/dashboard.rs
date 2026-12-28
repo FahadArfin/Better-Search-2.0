@@ -12,6 +12,8 @@ thread_local! {
 enum Jump {
     Root(i64),
     Child(usize),
+    Nested(usize),
+    Level(usize),
     Up,
     More(bool),
     Sort(usize),
@@ -28,6 +30,9 @@ pub struct Board {
     pub system: monitor::Sample,
     pub samples: Vec<[f64; 3]>,
     pub epoch: usize,
+    pub motion: Option<Instant>,
+    pub loading: bool,
+    depth: usize,
     cap: usize,
     logical: bool,
     treemap: bool,
@@ -42,6 +47,9 @@ pub struct Board {
 impl Board {
     pub fn reset(&mut self) {
         self.targets.clear();
+        self.motion = None;
+        self.loading = false;
+        self.depth = 0;
         self.icons = icons::Icons::default();
         self.ring = ring::Ring::default();
         self.hover = None;
@@ -54,6 +62,8 @@ impl Board {
         self.page = 0;
     }
     pub fn load(&mut self, db: PathBuf, tx: mpsc::Sender<Event>) {
+        self.loading = true;
+        let window = unsafe { GetParent(ui::LIST.get()) } as usize;
         let (id, offset) = self.trail.last().copied().unwrap_or_default();
         self.epoch += 1;
         let epoch = self.epoch;
@@ -67,9 +77,25 @@ impl Board {
                         folder
                     }
                 })
+                .map(|mut folder| {
+                    let _ = storage::load_layer(&db, &mut folder, disk);
+                    folder
+                })
                 .map_err(|e| e.to_string());
-            let _ = tx.send(Event::Storage(epoch, result));
+            if tx.send(Event::Storage(epoch, result)).is_ok() && window != 0 {
+                unsafe {
+                    PostMessageW(window as HWND, WM_TIMER, 1, 0);
+                }
+            }
         });
+    }
+    pub fn finish(&mut self, folder: Folder) {
+        self.depth = self.trail.len().saturating_sub(1);
+        self.folder = folder;
+        self.hover = None;
+        self.targets.clear();
+        self.ring.clear();
+        self.error.clear();
     }
     pub fn update(&mut self, s: monitor::Sample) {
         let ram = 100. * s.memory.saturating_sub(s.available) as f64 / s.memory.max(1) as f64;
@@ -124,6 +150,13 @@ impl Board {
         self.page = 0;
         self.load(db, tx);
     }
+    pub fn back(&mut self, db: &std::path::Path, tx: &mpsc::Sender<Event>) {
+        if self.trail.len() > 1 {
+            self.trail.pop();
+            self.page = 0;
+            self.load(db.to_owned(), tx.clone());
+        }
+    }
     pub fn hit(
         &mut self,
         db: &std::path::Path,
@@ -131,6 +164,14 @@ impl Board {
         pt: POINT,
     ) -> Option<String> {
         let j = self.target(pt)?;
+        if self.loading
+            && matches!(
+                j,
+                Jump::Child(_) | Jump::Nested(_) | Jump::More(_) | Jump::Mode | Jump::Refresh
+            )
+        {
+            return None;
+        }
         self.hover = None;
         match j {
             Jump::Root(id) => {
@@ -140,6 +181,15 @@ impl Board {
                 if self.trail.len() > 1 {
                     self.trail.pop();
                 }
+            }
+            Jump::Level(i) => self.trail.truncate(i + 1),
+            Jump::Nested(i) => {
+                let (parent, n) = self.folder.layer.get(i)?;
+                let id = self.folder.children.get(*parent)?.id;
+                if self.trail.is_empty() {
+                    self.trail.push((None, 0));
+                }
+                self.trail.extend([(Some(id), 0), (Some(n.id), 0)]);
             }
             Jump::Child(i) => {
                 let n = self.folder.children.get(i)?;
@@ -358,22 +408,59 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         );
         hits.push((r, Jump::Root(n.id)));
     }
-    if b.trail.len() > 1 {
-        link(dc, rect(28, 220, 68, 31), "← Up", Jump::Up, hits);
+    if b.depth > 0 {
+        let mut left = 28;
+        let limit = x - 361;
+        let depth = b.depth;
+        let names: Vec<_> = f
+            .path
+            .trim_end_matches('\\')
+            .rsplit('\\')
+            .take(depth)
+            .collect();
+        let count = if x > 940 { 3 } else { 2 };
+        let skip = depth.saturating_sub(count);
+        link(
+            dc,
+            rect(left, 220, 95, 31),
+            "All drives",
+            Jump::Level(0),
+            hits,
+        );
+        left += 105;
+        if skip > 0 {
+            link(dc, rect(left, 220, 54, 31), "…", Jump::Level(skip), hits);
+            left += 62;
+        }
+        for i in skip + 1..=depth {
+            let name = names.get(depth - i).copied().unwrap_or("…");
+            let width = ((limit - left) / (depth - i + 1) as i32)
+                .min(name.chars().count() as i32 * 9 + 40)
+                .max(32);
+            if i == depth {
+                text(dc, rect(left, 220, limit - left, 31), name, ink, 17, true);
+            } else {
+                link(
+                    dc,
+                    rect(left, 220, width - 7, 31),
+                    name,
+                    Jump::Level(i),
+                    hits,
+                );
+                left += width;
+            }
+        }
+    } else {
+        text(dc, rect(28, 218, x - 380, 34), "All drives", ink, 18, true);
     }
-    let start = if b.trail.len() > 1 { 106 } else { 28 };
-    text(
-        dc,
-        rect(start, 218, x - start - 370, 34),
-        &f.path,
-        ink,
-        18,
-        true,
-    );
     text(
         dc,
         rect(x - 350, 218, 330, 34),
-        &format!("{} indexed   ·   {} items", size(f.total), f.count),
+        &if b.loading {
+            "Updating folder…".into()
+        } else {
+            format!("{} indexed   ·   {} items", size(f.total), f.count)
+        },
         muted,
         16,
         true,
@@ -394,9 +481,11 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
     }
     blocks.retain(|n| n.bytes > 0);
     let area = rect(37, 274, split - 58, y - 328);
+    b.ring.progress = b.motion.map_or(1., |start| {
+        1. - (1. - (start.elapsed().as_secs_f32() / 0.19).min(1.)).powi(3)
+    });
     if !blocks.is_empty() && !b.treemap {
-        b.ring
-            .draw(dc, area, f, &blocks, b.hover, b.trail.len() > 1);
+        b.ring.draw(dc, area, f, &blocks, b.hover, b.depth > 0);
     } else {
         tiles(&blocks, area, 0, &mut v);
     }
@@ -528,6 +617,58 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         );
         hits.push((rect(split + 8, top, x - split - 45, 31), Jump::Child(j)));
     }
+    let below = 307 + (f.children.len().saturating_sub(first).min(capacity) as i32) * 32 + 12;
+    let slots = ((y - 100 - below - 38) / 36).clamp(0, 8) as usize;
+    if slots > 0 && !f.layer.is_empty() && !b.treemap {
+        fill(dc, rect(split + 17, below, x - split - 62, 1), line, 0);
+        text(
+            dc,
+            rect(split + 17, below + 4, x - split - 72, 31),
+            "Largest subfolders",
+            ink,
+            16,
+            true,
+        );
+        for (i, (parent, n)) in f.layer.iter().take(slots).enumerate() {
+            let top = below + 38 + i as i32 * 36;
+            let row = rect(split + 8, top, x - split - 45, 35);
+            if b.hover == Some(Jump::Nested(i)) {
+                fill(dc, row, colors()[5], 5);
+            }
+            let tint = ring::branch(f, i);
+            fill(dc, rect(split + 18, top + 10, 9, 5), tint, 3);
+            fill(dc, rect(split + 18, top + 13, 18, 12), tint, 3);
+            text(
+                dc,
+                rect(split + 45, top, x - split - 192, 34),
+                &format!("{}  ›  {}", f.children[*parent].name, n.name),
+                ink,
+                15,
+                false,
+            );
+            text(
+                dc,
+                rect(x - 138, top, 104, 34),
+                &size(n.bytes),
+                muted,
+                14,
+                false,
+            );
+            fill(
+                dc,
+                rect(
+                    split + 45,
+                    top + 33,
+                    ((x - split - 205) as f64 * n.bytes as f64 / f.layer[0].1.bytes.max(1) as f64)
+                        as i32,
+                    2,
+                ),
+                tint,
+                0,
+            );
+            hits.push((row, Jump::Nested(i)));
+        }
+    }
     text(
         dc,
         rect(split + 17, y - 90, x - split - 240, 35),
@@ -566,6 +707,16 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
             && let Some(n) = f.children.get(i)
         {
             &n.name
+        } else if let Some(Jump::Nested(i)) = b.hover
+            && let Some((_, n)) = f.layer.get(i)
+        {
+            &n.name
+        } else if !b.treemap && !f.layer.is_empty() {
+            if b.depth == 0 {
+                "Choose a drive on the inner ring or jump straight to a folder on the outer ring."
+            } else {
+                "Outer ring   •   Largest subfolders         Click the center or press Backspace to go up."
+            }
         } else if b.logical {
             "Logical file lengths, counted per path. Select a folder to explore or a file to reveal in Explorer."
         } else {

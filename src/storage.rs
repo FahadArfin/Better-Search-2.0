@@ -47,6 +47,7 @@ pub struct Folder {
     pub path: String,
     pub total: i64,
     pub children: Vec<Node>,
+    pub layer: Vec<(usize, Node)>,
     pub count: usize,
     pub offset: usize,
 }
@@ -81,9 +82,38 @@ pub fn browse_mode(db: &Path, id: Option<i64>, offset: usize, disk: bool) -> Res
         path,
         total,
         children,
+        layer: Vec::new(),
         count,
         offset,
     })
+}
+// A single extra level from indexed totals. Cap both lookups and retained rows.
+pub fn load_layer(db: &Path, folder: &mut Folder, disk: bool) -> Result<()> {
+    folder.layer.clear();
+    let c = reader(db)?;
+    let col = if disk { "disk" } else { "bytes" };
+    let mut q=c.prepare(&format!("SELECT i.id,i.name,t.{col} FROM items i JOIN totals t ON t.id=i.id WHERE i.parent=? AND i.kind=1 AND t.{col}>0 ORDER BY t.{col} DESC,i.name LIMIT 8"))?;
+    for (index, parent) in folder.children.iter().enumerate().take(8) {
+        if !parent.folder || parent.bytes <= 0 || parent.bytes < folder.total / 100 {
+            continue;
+        }
+        let mut rows = q.query([parent.id])?;
+        while let Some(r) = rows.next()? {
+            folder.layer.push((
+                index,
+                Node {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    bytes: r.get(2)?,
+                    folder: true,
+                },
+            ));
+        }
+    }
+    folder
+        .layer
+        .sort_by_key(|(_, n)| std::cmp::Reverse(n.bytes));
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
@@ -97,7 +127,11 @@ mod tests {
         fs::write(root.join("src/nested/a.bin"), [1; 1200])?;
         fs::write(root.join("b.txt"), [1; 20])?;
         build(&db, std::slice::from_ref(&root), |_| true)?;
-        let top = browse(&db, None, 0)?;
+        let mut top = browse(&db, None, 0)?;
+        load_layer(&db, &mut top, false)?;
+        assert_eq!(top.layer.len(), 1);
+        assert_eq!(top.layer[0].1.name, "nested");
+        assert_eq!(top.layer[0].1.bytes, 1200);
         assert_eq!(top.total, 1220);
         let id = top.children[0].id;
         assert_eq!(browse(&db, Some(id), 0)?.total, 1200);

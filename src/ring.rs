@@ -13,6 +13,20 @@ pub(super) fn color(i: usize) -> u32 {
     SWATCH[i % SWATCH.len()]
 }
 
+pub(super) fn branch(f: &Folder, i: usize) -> u32 {
+    let parent = f.layer[i].0;
+    let k = f.layer[..i].iter().filter(|v| v.0 == parent).count();
+    let palette = if parent.is_multiple_of(2) {
+        [
+            0x5495ed, 0x8a84ef, 0x55c2e1, 0xb999fe, 0x86c9ff, 0x6995bc, 0x6471c5, 0x678fae,
+        ]
+    } else {
+        [
+            0x35b79c, 0x9ad483, 0x68b9ae, 0x97d7c6, 0xf3cb7a, 0x88b893, 0xe9ad7e, 0x63ccb3,
+        ]
+    };
+    palette[k % 8]
+}
 #[derive(Default)]
 pub(super) struct Ring {
     token: usize,
@@ -20,6 +34,8 @@ pub(super) struct Ring {
     radius: f32,
     up: bool,
     arcs: Vec<(f32, Jump)>,
+    outer: Vec<(f32, Jump)>,
+    pub(super) progress: f32,
 }
 impl Drop for Ring {
     fn drop(&mut self) {
@@ -62,6 +78,7 @@ unsafe fn centered(dc: HDC, x: i32, y: i32, width: i32, t: &str, ink: u32, sz: i
 impl Ring {
     pub(super) fn clear(&mut self) {
         self.arcs.clear();
+        self.outer.clear();
     }
     pub(super) fn target(&self, p: POINT) -> Option<Jump> {
         if self.arcs.is_empty() {
@@ -70,14 +87,19 @@ impl Ring {
         let dx = (p.x - self.center.0) as f32;
         let dy = (p.y - self.center.1) as f32;
         let distance = dx.hypot(dy);
-        if distance < self.radius * 0.58 {
+        if distance < self.radius * if self.outer.is_empty() { 0.58 } else { 0.49 } {
             return self.up.then_some(Jump::Up);
         }
         if distance > self.radius + 5. {
             return None;
         }
         let angle = dx.atan2(-dy).to_degrees().rem_euclid(360.);
-        self.arcs.iter().find(|(end, _)| angle < *end).map(|v| v.1)
+        let track = if !self.outer.is_empty() && distance >= self.radius * 0.79 {
+            &self.outer
+        } else {
+            &self.arcs
+        };
+        track.iter().find(|(end, _)| angle < *end).map(|v| v.1)
     }
     pub(super) unsafe fn draw(
         &mut self,
@@ -93,6 +115,7 @@ impl Ring {
         let y = (area.top + area.bottom) / 2;
         let radius =
             (((area.right - area.left).min(area.bottom - area.top) / 2) - 14).max(1) as f32;
+        let radius = radius * (0.86 + 0.14 * self.progress);
         self.center = (x, y);
         self.radius = radius;
         self.up = up;
@@ -122,6 +145,38 @@ impl Ring {
         }
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
         let sum = blocks.iter().map(|n| n.bytes as f64).sum::<f64>().max(1.);
+        let layered = !f.layer.is_empty();
+        let draw_arc = |start: f32, sweep: f32, mid: f32, width: f32, tint: u32, lift: f32| {
+            if sweep <= 0.01 {
+                return;
+            }
+            let gap = if sweep >= 359.99 {
+                0.
+            } else {
+                (135. / radius).min(sweep * 0.21)
+            };
+            let mut pen = nil();
+            let r = mid * radius + lift * 0.5;
+            if GdipCreatePen1(
+                0xff000000 | tint,
+                radius * width + lift,
+                UnitPixel,
+                &mut pen,
+            ) == 0
+            {
+                GdipDrawArc(
+                    g,
+                    pen,
+                    (x + origin.x) as f32 - r,
+                    (y + origin.y) as f32 - r,
+                    r * 2.,
+                    r * 2.,
+                    start - 90. + gap / 2.,
+                    sweep - gap,
+                );
+                GdipDeletePen(pen);
+            }
+        };
         let mut start = 0f32;
         let mut labels = Vec::new();
         let mut focus = None;
@@ -142,39 +197,71 @@ impl Ring {
             };
             self.arcs.push((end, action));
             let sweep = end - start;
-            let gap = if blocks.len() == 1 {
-                0.
-            } else {
-                (135. / radius).min(sweep * 0.22)
-            };
-            let r = radius * 0.79 + if active { 2.5 } else { 0. };
-            let mut pen = nil();
+            let mid = if layered { 0.63 } else { 0.79 };
+            let r = radius * mid;
             let tint = j.map(color).unwrap_or(0x909aad);
-            if GdipCreatePen1(
-                0xff000000 | tint,
-                radius * 0.42 + if active { 5. } else { 0. },
-                UnitPixel,
-                &mut pen,
-            ) == 0
-            {
-                GdipDrawArc(
-                    g,
-                    pen,
-                    (x + origin.x) as f32 - r,
-                    (y + origin.y) as f32 - r,
-                    r * 2.,
-                    r * 2.,
-                    start - 90. + gap * 0.5,
-                    sweep - gap,
-                );
-                GdipDeletePen(pen);
+            draw_arc(
+                start,
+                sweep,
+                mid,
+                if layered { 0.28 } else { 0.42 },
+                tint,
+                if active { 4. } else { 0. },
+            );
+            if layered {
+                let mut cursor = start;
+                for (k, (parent, child)) in f.layer.iter().enumerate() {
+                    if Some(*parent) != j {
+                        continue;
+                    }
+                    let next = (cursor + 360. * (child.bytes as f64 / sum) as f32).min(end);
+                    if next <= cursor {
+                        continue;
+                    }
+                    let cmd = Jump::Nested(k);
+                    let lit = hover == Some(cmd);
+                    if lit {
+                        focus = Some(child);
+                    }
+                    draw_arc(
+                        cursor,
+                        next - cursor,
+                        0.9,
+                        0.2,
+                        branch(f, k),
+                        if lit {
+                            8.
+                        } else if active {
+                            3.
+                        } else {
+                            0.
+                        },
+                    );
+                    self.outer.push((next, cmd));
+                    cursor = next;
+                }
+                if cursor < end {
+                    draw_arc(
+                        cursor,
+                        end - cursor,
+                        0.9,
+                        0.2,
+                        0x586677,
+                        if active { 3. } else { 0. },
+                    );
+                    self.outer.push((end, action));
+                }
             }
             if sweep > 23. && radius >= 135. {
                 let angle = (start + sweep / 2.).to_radians();
                 labels.push((
                     x + (angle.sin() * r) as i32,
                     y - (angle.cos() * r) as i32,
-                    format!("{:.0}%", fraction * 100.),
+                    if !up && sweep > 42. {
+                        format!("{}  {:.0}%", n.name.trim_end_matches('\\'), fraction * 100.)
+                    } else {
+                        format!("{:.0}%", fraction * 100.)
+                    },
                 ));
             }
             start = end;
@@ -182,10 +269,20 @@ impl Ring {
         GdipDeleteGraphics(g);
         SetViewportOrgEx(dc, origin.x, origin.y, nil());
         for (a, b, t) in labels {
-            centered(dc, a, b, 52, &t, 0x112032, 14);
+            centered(dc, a, b, 82, &t, 0x112032, 14);
         }
-        let width = (radius * 1.02) as i32;
-        let (name, value) = focus.map_or(("Indexed", f.total), |n| (n.name.as_str(), n.bytes));
+        let width = (radius * if layered { 0.86 } else { 1.02 }) as i32;
+        let (name, value) = focus.map_or(
+            (
+                f.path
+                    .trim_end_matches('\\')
+                    .rsplit('\\')
+                    .next()
+                    .unwrap_or("Indexed"),
+                f.total,
+            ),
+            |n| (n.name.as_str(), n.bytes),
+        );
         centered(dc, x, y - 29, width, name, muted, 15);
         centered(
             dc,
@@ -212,6 +309,7 @@ fn angle_hits_match_clockwise_arcs() {
     let r = Ring {
         radius: 100.,
         up: true,
+        outer: Vec::new(),
         arcs: vec![(90., Jump::Child(2)), (360., Jump::Child(4))],
         ..Default::default()
     };
@@ -219,4 +317,18 @@ fn angle_hits_match_clockwise_arcs() {
     assert_eq!(r.target(POINT { x: -80, y: 0 }), Some(Jump::Child(4)));
     assert_eq!(r.target(POINT { x: 0, y: 0 }), Some(Jump::Up));
     assert_eq!(r.target(POINT { x: 85, y: 85 }), None);
+}
+
+#[test]
+fn outer_ring_has_distinct_targets() {
+    let r = Ring {
+        radius: 100.,
+        up: true,
+        arcs: vec![(360., Jump::Child(1))],
+        outer: vec![(180., Jump::Nested(3)), (360., Jump::Child(1))],
+        ..Default::default()
+    };
+    assert_eq!(r.target(POINT { x: 92, y: 0 }), Some(Jump::Nested(3)));
+    assert_eq!(r.target(POINT { x: 68, y: 0 }), Some(Jump::Child(1)));
+    assert_eq!(r.target(POINT { x: -92, y: 0 }), Some(Jump::Child(1)));
 }
