@@ -9,7 +9,7 @@ pub use settings::{cache, compress, lines, save_lines, toggle};
 use settings::{excluded, tune};
 mod ntfs;
 use anyhow::{Result, ensure};
-pub use live::sync;
+pub use live::{LiveIndex, sync};
 use rusqlite::{Connection, OpenFlags, params};
 use std::{
     env, fs,
@@ -143,6 +143,7 @@ fn build_inner(
  CREATE TABLE dirs(id INTEGER PRIMARY KEY,drive TEXT,frn INTEGER,path TEXT);
  CREATE INDEX refs ON dirs(drive,frn);
  CREATE VIRTUAL TABLE names USING fts5(name,content='items',content_rowid='id',tokenize='trigram',columnsize=0);
+ CREATE TABLE build_exclusions(path TEXT);
  CREATE TABLE volumes(drive TEXT PRIMARY KEY,journal INTEGER,cursor INTEGER);
  CREATE TABLE stats(entries INTEGER,skipped INTEGER,scope TEXT);
  BEGIN;")?;
@@ -156,6 +157,9 @@ fn build_inner(
         batch: true,
         skip: lines(db, "exclude"),
     };
+    for skip in &scan.skip {
+        c.execute("INSERT INTO build_exclusions VALUES(?)", [skip])?;
+    }
     for (i, root) in roots.iter().enumerate() {
         ensure!(!excluded(root, &scan.skip), "Root excluded");
         let drive = root

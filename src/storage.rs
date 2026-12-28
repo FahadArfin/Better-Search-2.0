@@ -40,11 +40,23 @@ pub(super) fn flush(c: &Connection) -> Result<()> {
     } else {
         ""
     };
+    let extra = if counters.is_empty() {
+        ""
+    } else {
+        " OR entries IS NOT excluded.entries OR files IS NOT excluded.files OR folders IS NOT excluded.folders"
+    };
     let mut update = c.prepare_cached(&format!(
-        "INSERT OR REPLACE INTO totals SELECT ?1,
+        "INSERT INTO totals SELECT ?1,
         coalesce(sum(CASE WHEN kind=0 THEN size ELSE coalesce(t.bytes,0) END),0),
         coalesce(sum(CASE WHEN kind=0 THEN max(0,i.allocated) ELSE coalesce(t.disk,0) END),0)
-        {counters} FROM items i LEFT JOIN totals t ON t.id=i.id WHERE i.parent=?1"
+        {counters} FROM items i LEFT JOIN totals t ON t.id=i.id WHERE i.parent=?1
+        ON CONFLICT(id) DO UPDATE SET bytes=excluded.bytes,disk=excluded.disk
+        {} WHERE bytes IS NOT excluded.bytes OR disk IS NOT excluded.disk {extra}",
+        if counters.is_empty() {
+            ""
+        } else {
+            ",entries=excluded.entries,files=excluded.files,folders=excluded.folders"
+        }
     ))?;
     for id in ids {
         update.execute([id])?;
@@ -344,6 +356,90 @@ mod tests {
         c.execute("UPDATE items SET size=31 WHERE name='b.txt'", [])?;
         flush(&c)?;
         assert_eq!(browse(&db, None, 0)?.total, 31);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod flush_tests {
+    use super::*;
+
+    fn indexed_tree() -> Result<Connection> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY,parent INTEGER,kind INTEGER,size INTEGER,allocated INTEGER);
+             CREATE TABLE dirs(id INTEGER PRIMARY KEY,path TEXT);
+             INSERT INTO dirs VALUES(-1,'root'),(1,'root/child'),(2,'root/child/grandchild');
+             INSERT INTO items VALUES(1,-1,1,0,0),(2,1,1,0,0),(3,2,0,11,16),(4,-1,0,7,8);",
+        )?;
+        init(&c)?;
+        Ok(c)
+    }
+
+    #[test]
+    fn flush_skips_unchanged_totals() -> Result<()> {
+        let c = indexed_tree()?;
+        c.execute(
+            "UPDATE items SET size=size, allocated=allocated WHERE id=3",
+            [],
+        )?;
+        let before = c.total_changes();
+        flush(&c)?;
+        // The only write clears the dirty row for the grandchild.
+        assert_eq!(c.total_changes() - before, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn flush_updates_recursive_counters_without_size_changes() -> Result<()> {
+        let c = indexed_tree()?;
+        let counters = |id| -> rusqlite::Result<(i64, i64, i64, i64, i64)> {
+            c.query_row(
+                "SELECT bytes,disk,entries,files,folders FROM totals WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+        };
+        c.execute("INSERT INTO items VALUES(5,2,0,0,0)", [])?;
+        flush(&c)?;
+        assert_eq!(counters(2)?, (11, 16, 2, 2, 0));
+        assert_eq!(counters(1)?, (11, 16, 1, 2, 1));
+        assert_eq!(counters(-1)?, (18, 24, 2, 3, 2));
+
+        c.execute_batch(
+            "INSERT INTO dirs VALUES(6,'root/child/grandchild/empty');
+             INSERT INTO items VALUES(6,2,1,0,0);",
+        )?;
+        flush(&c)?;
+        assert_eq!(counters(2)?, (11, 16, 3, 2, 1));
+        assert_eq!(counters(1)?, (11, 16, 1, 2, 2));
+        assert_eq!(counters(-1)?, (18, 24, 2, 3, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn flush_supports_legacy_totals() -> Result<()> {
+        let c = indexed_tree()?;
+        c.execute_batch(
+            "ALTER TABLE totals DROP COLUMN entries;
+             ALTER TABLE totals DROP COLUMN files;
+             ALTER TABLE totals DROP COLUMN folders;",
+        )?;
+        c.execute("UPDATE items SET size=size WHERE id=3", [])?;
+        let before = c.total_changes();
+        flush(&c)?;
+        assert_eq!(c.total_changes() - before, 1);
+
+        c.execute("UPDATE items SET size=30, allocated=32 WHERE id=3", [])?;
+        flush(&c)?;
+        let sizes = |id| -> rusqlite::Result<(i64, i64)> {
+            c.query_row("SELECT bytes,disk FROM totals WHERE id=?", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+        };
+        assert_eq!(sizes(2)?, (30, 32));
+        assert_eq!(sizes(1)?, (30, 32));
+        assert_eq!(sizes(-1)?, (37, 40));
         Ok(())
     }
 }

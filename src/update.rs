@@ -168,6 +168,7 @@ impl Package {
     pub fn restart(self) -> Result<()> {
         self.install(&std::env::current_exe()?, |exe| {
             Command::new(exe)
+                .arg("--after-update")
                 .spawn()
                 .context("Unable to launch update")?;
             Ok(())

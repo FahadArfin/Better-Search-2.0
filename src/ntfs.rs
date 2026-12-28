@@ -125,7 +125,9 @@ pub fn changed(
     root: &Path,
     journal: i64,
     cursor: i64,
-) -> Result<(i64, std::collections::BTreeSet<i64>)> {
+    data: &mut [u8],
+    parents: &mut std::collections::BTreeSet<i64>,
+) -> Result<i64> {
     let file = open(root, FILE_READ_ATTRIBUTES)?;
     let req = READ_USN_JOURNAL_DATA_V1 {
         StartUsn: cursor,
@@ -135,7 +137,6 @@ pub fn changed(
         MaxMajorVersion: 2,
         ..Default::default()
     };
-    let mut data = vec![0u8; 262144];
     let mut n = 0;
     if unsafe {
         DeviceIoControl(
@@ -155,7 +156,6 @@ pub fn changed(
     ensure!(n >= 8, "Short journal read");
     let next = i64::from_le_bytes(data[..8].try_into()?);
     let mut rows = &data[8..n as usize];
-    let mut parents = std::collections::BTreeSet::new();
     while !rows.is_empty() {
         ensure!(rows.len() >= 60, "Truncated USN record");
         let size = u32::from_le_bytes(rows[..4].try_into()?) as usize;
@@ -166,5 +166,5 @@ pub fn changed(
         parents.insert(i64::from_le_bytes(rows[16..24].try_into()?));
         rows = &rows[size..];
     }
-    Ok((next, parents))
+    Ok(next)
 }

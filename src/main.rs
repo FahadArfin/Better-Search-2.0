@@ -2,6 +2,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use better_search::*;
 mod actions;
+mod activity;
 mod shell;
 use shell::FileAction;
 mod context_menu;
@@ -290,7 +291,8 @@ enum Event {
     System(usize, monitor::Sample),
     Progress(Stats),
     Done(Result<Stats, String>),
-    Synced(Result<usize, String>),
+    RebuildPrompt(LiveIndex, Vec<PathBuf>, &'static str),
+    Synced(LiveIndex, Result<usize, String>),
     Preview(usize, Content),
     Playback(usize, Result<video::State, String>),
     Rows(usize, Result<Vec<Hit>, String>, usize),
@@ -354,6 +356,20 @@ unsafe fn run() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    let Some(_desktop) = activity::desktop(&db)? else {
+        let existing = FindWindowW(w!("BetterSearchDesktop"), nil());
+        if !existing.is_null() {
+            if IsIconic(existing) != 0 {
+                ShowWindow(existing, SW_RESTORE);
+            }
+            SetForegroundWindow(existing);
+        }
+        return Ok(());
+    };
+    let mut activity = activity::Activity::new(&db);
+    let mut live = LiveIndex::default();
+    let mut manual = false;
+    let mut queued_refresh = None;
     STATE.with_borrow_mut(|b| {
         b.logical = lines(&db, "storageSize")
             .first()
@@ -790,6 +806,10 @@ unsafe fn run() -> anyhow::Result<()> {
                         thread::spawn(move || {
                             let mut monitor = monitor::Monitor::new();
                             while token.load(Ordering::Relaxed) == ticket {
+                                if IsIconic(target as HWND) != 0 {
+                                    thread::sleep(Duration::from_secs(2));
+                                    continue;
+                                }
                                 if tx.send(Event::System(ticket, monitor.sample())).is_err() {
                                     return;
                                 }
@@ -1114,8 +1134,49 @@ unsafe fn run() -> anyhow::Result<()> {
                         tools,
                         if TAB.get() == 51 { &[] } else { &items },
                         STATE.with_borrow(|b| b.logical),
+                        activity.quiet,
                     );
                     match cmd {
+                        24 => {
+                            let quiet = !activity.quiet;
+                            match save_lines(
+                                &db,
+                                "ssd",
+                                &[if quiet { "on".into() } else { "off".into() }],
+                            ) {
+                                Ok(()) => {
+                                    activity.quiet = quiet;
+                                    poll = Instant::now() + activity.interval();
+                                    label(
+                                        status,
+                                        if quiet {
+                                            "SSD-friendly mode on"
+                                        } else {
+                                            "SSD-friendly mode off"
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    MessageBoxW(
+                                        h,
+                                        wide(&e.to_string()).as_ptr(),
+                                        w!("SSD-friendly mode"),
+                                        MB_ICONERROR,
+                                    );
+                                }
+                            }
+                        }
+                        25 => {
+                            MessageBoxW(
+                                h,
+                                wide(&activity.describe(poll, syncing)).as_ptr(),
+                                w!("Read / write activity"),
+                                MB_OK,
+                            );
+                        }
+                        26 => {
+                            PostMessageW(h, ACTION, 2, 1);
+                        }
                         22 | 23 => {
                             if let Err(e) =
                                 STATE.with_borrow_mut(|b| b.set_size_mode(cmd == 23, &db, &send))
@@ -1474,33 +1535,36 @@ unsafe fn run() -> anyhow::Result<()> {
                         continue;
                     }
                     if syncing {
-                        label(status, "Finishing journal updates. Retry in a moment.");
+                        queued_refresh = Some(msg.lParam);
+                        label(status, "Refresh queued");
                         continue;
                     }
-                    let roots = drives.clone();
-                    let question = format!(
-                        "Replace the index with file and folder names on {}?\n\nThe scan may take minutes or hours. Your current index stays searchable during the scan.",
-                        roots
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
-                    if MessageBoxW(h, wide(&question).as_ptr(), w!("Refresh"), MB_OKCANCEL) != IDOK
-                    {
-                        continue;
-                    }
-                    let flag = Arc::new(AtomicBool::new(false));
-                    cancel = Some(flag.clone());
-                    label(scan, "Cancel scan");
-                    label(status, "Starting scan…");
-                    let tx = send.clone();
+                    syncing = true;
+                    manual = true;
+                    label(status, "Checking index coverage...");
                     let path = db.clone();
+                    let out = send.clone();
+                    let mut worker = std::mem::take(&mut live);
+                    let force = msg.lParam == 1;
                     thread::spawn(move || {
-                        let res = build(&path, &roots, |s| {
-                            tx.send(Event::Progress(s)).is_ok() && !flag.load(Ordering::Relaxed)
-                        });
-                        let _ = tx.send(Event::Done(res.map_err(|e| e.to_string())));
+                        let roots = fixed_drives();
+                        let decision = if force {
+                            Ok(Some("Full rebuild requested."))
+                        } else {
+                            worker.rebuild_reason(&path, &roots)
+                        };
+                        let event = match decision {
+                            Ok(Some(reason)) => Event::RebuildPrompt(worker, roots, reason),
+                            Ok(None) => {
+                                let result = worker.sync(&path).map_err(|e| e.to_string());
+                                Event::Synced(worker, result)
+                            }
+                            Err(e) => {
+                                worker.changed = 0;
+                                Event::Synced(worker, Err(e.to_string()))
+                            }
+                        };
+                        let _ = out.send(event);
                     });
                 }
                 6 | 42..=47 => {
@@ -1601,15 +1665,17 @@ unsafe fn run() -> anyhow::Result<()> {
                 && ready.is_none()
                 && !syncing
                 && cancel.is_none()
-                && db.exists()
                 && Instant::now() >= poll
+                && db.exists()
                 && (TAB.get() != 51 || !STATE.with_borrow(|b| b.loading))
             {
                 syncing = true;
                 let out = send.clone();
                 let path = db.clone();
+                let mut worker = std::mem::take(&mut live);
                 thread::spawn(move || {
-                    let _ = out.send(Event::Synced(sync(&path).map_err(|e| e.to_string())));
+                    let result = worker.sync(&path).map_err(|e| e.to_string());
+                    let _ = out.send(Event::Synced(worker, result));
                 });
             }
 
@@ -1801,40 +1867,94 @@ unsafe fn run() -> anyhow::Result<()> {
                         }
                         InvalidateRect(h, nil(), 0);
                     }
-                    Event::Synced(result) => {
+                    Event::RebuildPrompt(worker, roots, reason) => {
+                        live = worker;
+                        syncing = false;
+                        manual = false;
+                        queued_refresh = None;
+                        if closing {
+                            PostQuitMessage(0);
+                            continue;
+                        }
+                        if ready.is_some() {
+                            continue;
+                        }
+                        label(status, "");
+                        let question = format!(
+                            "{reason}\n\nReplace the index with file and folder names on {}?\n\nThe scan may take minutes or hours. Your current index stays searchable during the scan.",
+                            roots
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        if MessageBoxW(h, wide(&question).as_ptr(), w!("Refresh"), MB_OKCANCEL)
+                            != IDOK
+                        {
+                            continue;
+                        }
+                        let flag = Arc::new(AtomicBool::new(false));
+                        cancel = Some(flag.clone());
+                        label(scan, "Cancel scan");
+                        label(status, "Starting scan…");
+                        let tx = send.clone();
+                        let path = db.clone();
+                        thread::spawn(move || {
+                            let res = build(&path, &roots, |s| {
+                                tx.send(Event::Progress(s)).is_ok() && !flag.load(Ordering::Relaxed)
+                            });
+                            let _ = tx.send(Event::Done(res.map_err(|e| e.to_string())));
+                        });
+                    }
+                    Event::Synced(worker, result) => {
+                        live = worker;
                         syncing = false;
                         if closing {
                             PostQuitMessage(0);
                             continue;
                         }
-                        poll = Instant::now() + Duration::from_secs(5);
+                        poll = Instant::now() + activity.record(&result, live.commits);
+                        if let Some(action) = queued_refresh.take() {
+                            PostMessageW(h, ACTION, 2, action);
+                        }
+                        if std::mem::take(&mut manual)
+                            && let Ok(n) = &result
+                        {
+                            let message = if !input(edit).trim().is_empty() {
+                                format!(
+                                    "Index refreshed ({n} changed folders). Repeat search for latest results."
+                                )
+                            } else {
+                                format!("Index refreshed: {n} changed folders")
+                            };
+                            label(status, &message);
+                        }
                         if cancel.is_none() {
-                            match result {
-                                Ok(n) => {
-                                    if n > 0 && TAB.get() == 51 {
-                                        STATE.with_borrow_mut(|b| {
-                                            if !b.loading && !b.browsing_tree() {
-                                                b.load(db.clone(), send.clone())
-                                            }
-                                        });
+                            if let Err(e) = result {
+                                label(status, &format!("Journal update issue: {e}"));
+                            }
+                            let n = live.changed;
+                            if n > 0 && TAB.get() == 51 {
+                                STATE.with_borrow_mut(|b| {
+                                    if !b.loading && !b.browsing_tree() {
+                                        b.load(db.clone(), send.clone())
                                     }
-                                    if n > 0
-                                        && TAB.get() == 50
-                                        && duplicate.is_none()
-                                        && !pending
-                                        && !input(edit).trim().is_empty()
-                                        && SendMessageW(list, LB_GETTOPINDEX, 0, 0) == 0
-                                        && SendMessageW(list, LB_GETCURSEL, 0, 0) < 0
-                                        && !input(edit).contains("sort:")
-                                    {
-                                        generation += 1;
-                                        latest.store(generation, Ordering::Relaxed);
-                                        current_query = scoped(&input(edit), &drive_scope);
-                                        pending = true;
-                                        request.send((generation, current_query.clone(), 0))?;
-                                    }
-                                }
-                                Err(e) => label(status, &format!("Updates paused   •   {e}")),
+                                });
+                            }
+                            if n > 0
+                                && TAB.get() == 50
+                                && duplicate.is_none()
+                                && !pending
+                                && !input(edit).trim().is_empty()
+                                && SendMessageW(list, LB_GETTOPINDEX, 0, 0) == 0
+                                && SendMessageW(list, LB_GETCURSEL, 0, 0) < 0
+                                && !input(edit).contains("sort:")
+                            {
+                                generation += 1;
+                                latest.store(generation, Ordering::Relaxed);
+                                current_query = scoped(&input(edit), &drive_scope);
+                                pending = true;
+                                request.send((generation, current_query.clone(), 0))?;
                             }
                         }
                     }
@@ -1853,6 +1973,7 @@ unsafe fn run() -> anyhow::Result<()> {
                         }
                         match res {
                             Ok(s) => {
+                                poll = Instant::now();
                                 label(
                                     status,
                                     &format!("{} indexed · {} skipped", s.entries, s.skipped),

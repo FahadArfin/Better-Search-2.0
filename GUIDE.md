@@ -6,7 +6,15 @@
 
 Launch **better-search.exe** as a normal user. The portable preview is unsigned. Select **Refresh** to review the drive letters and build the live index. Rebuild older indexes once for Storage and allocation data. A rebuild uses temporary disk space and keeps the previous snapshot available until replacement.
 
-The app polls supported NTFS journals about every five seconds while open and replays available records at startup. Rebuild after a journal gap or changes to exclusions. Drives without readable journals require a manual refresh. Selection, scrolling, sorting and later pages can defer visible refresh. Repeat a query to refresh the view.
+After startup, **Refresh** first checks whether the existing index can catch up from the NTFS journals. If so, it reads changes immediately. If the journals have expired, the indexed roots differ from the current fixed drives, or exclusions have changed, it explains why and asks before replacing the index. Confirming a rebuild scopes the index to the listed fixed drives, including when the previous index covered only specific folders. **Settings → Full rebuild** forces this confirmation. To keep elevated NTFS coverage, use the dedicated elevated rebuild option instead. Selection, scrolling, sorting and later pages can defer visible refresh. Repeat a query to refresh the view.
+
+## Background I/O
+
+- **Settings → SSD-friendly mode** is on by default in v0.4.18. After the initial check, active indexing waits 60 seconds between checks. Idle intervals increase to 120 and then 180 seconds. Turn it off for a 5–60 second interval. Errors retry after five minutes. Refresh bypasses the delay.
+- **Settings → Read / write activity** shows Windows process transfer totals since launch, journal checks, committed index batches and the latest check status. These numbers include cached and non-disk transfers. Separate CLI and elevated rebuild processes have their own counters. The app keeps these statistics in memory.
+- The indexer reuses a 256 KiB journal buffer and combines up to four blocks per batch. It checks each affected parent once per batch, skips identical metadata and avoids rewriting unchanged storage totals. Large individual directories and subtree moves can still require more time and memory.
+- Checks with no indexed changes usually keep progress in RAM. Real edits and occasional progress checkpoints save the journal position to limit replay. A restart can safely replay uncommitted progress while Windows retains those records. The app never starts a full rebuild automatically.
+- One desktop per profile can run starting with v0.4.18. Close older builds when switching. System sampling pauses while minimized.
 
 ## Updating the desktop app
 
