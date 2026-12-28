@@ -48,6 +48,7 @@ pub fn journal(root: &Path) -> Result<(i64, i64, i64)> {
 #[derive(Debug)]
 pub struct Entry {
     pub name: String,
+    pub frn: i64,
     pub kind: i64,
     pub size: i64,
     pub modified: i64,
@@ -100,6 +101,7 @@ pub fn entries(
                     1
                 };
                 emit(Entry {
+                    frn: row.FileId,
                     name,
                     kind,
                     size: row.EndOfFile,
@@ -113,4 +115,54 @@ pub fn entries(
         }
     }
     Ok(())
+}
+
+/// Non-elevated NTFS returns file references but strips names. Refresh each
+/// affected parent once, including both sides of a move.
+pub fn changed(
+    root: &Path,
+    journal: i64,
+    cursor: i64,
+) -> Result<(i64, std::collections::BTreeSet<i64>)> {
+    let file = open(root, FILE_READ_ATTRIBUTES)?;
+    let req = READ_USN_JOURNAL_DATA_V1 {
+        StartUsn: cursor,
+        ReasonMask: 0x803fffff,
+        UsnJournalID: journal as u64,
+        MinMajorVersion: 2,
+        MaxMajorVersion: 2,
+        ..Default::default()
+    };
+    let mut data = vec![0u8; 262144];
+    let mut n = 0;
+    if unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_READ_UNPRIVILEGED_USN_JOURNAL,
+            (&req as *const READ_USN_JOURNAL_DATA_V1).cast(),
+            std::mem::size_of_val(&req) as u32,
+            data.as_mut_ptr().cast(),
+            data.len() as u32,
+            &mut n,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    ensure!(n >= 8, "Short journal read");
+    let next = i64::from_le_bytes(data[..8].try_into()?);
+    let mut rows = &data[8..n as usize];
+    let mut parents = std::collections::BTreeSet::new();
+    while !rows.is_empty() {
+        ensure!(rows.len() >= 60, "Truncated USN record");
+        let size = u32::from_le_bytes(rows[..4].try_into()?) as usize;
+        ensure!(
+            size >= 60 && size <= rows.len() && rows[4..6] == [2, 0],
+            "Unsupported USN record"
+        );
+        parents.insert(i64::from_le_bytes(rows[16..24].try_into()?));
+        rows = &rows[size..];
+    }
+    Ok((next, parents))
 }

@@ -27,6 +27,7 @@ fn main() -> Result<()> {
                 println!("{p}")
             }
         }
+        Some("sync") => println!("{} directories refreshed", sync(&db)?),
         Some("status") => println!("{:?}", stats(&db)?),
         _ => bail!("Use bs index C:\\ E:\\ | bs find TEXT | bs status"),
     }

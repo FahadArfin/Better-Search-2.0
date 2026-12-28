@@ -1,5 +1,7 @@
+mod live;
 mod ntfs;
 use anyhow::{Result, ensure};
+pub use live::sync;
 use rusqlite::{Connection, OpenFlags, params};
 use std::{
     env, fs,
