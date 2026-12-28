@@ -65,6 +65,7 @@ pub unsafe fn library(
     key: &str,
     edit: HWND,
     list: HWND,
+    drive_scope: &mut String,
 ) -> anyhow::Result<String> {
     let mut entries = lines(db, key);
     let mut menu = vec![
@@ -80,9 +81,7 @@ pub unsafe fn library(
     let action = popup(h, anchor, &menu);
     if action == 1 {
         let mut v = if key == "saved" {
-            format!("{} {}", input(edit), NAV[ACTIVE.get() - 20].1)
-                .trim()
-                .to_owned()
+            scoped(&input(edit), drive_scope)
         } else {
             selected(list).ok_or_else(|| anyhow::anyhow!("Select a result first"))?
         };
@@ -117,7 +116,7 @@ pub unsafe fn library(
         let v = entries.remove(action - 3);
         match key {
             "saved" => {
-                PostMessageW(h, ACTION, 20, 0);
+                drive_scope.clear();
                 label(edit, &v);
                 SetFocus(edit);
             }

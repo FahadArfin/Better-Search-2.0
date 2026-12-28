@@ -7,6 +7,7 @@ use shell::FileAction;
 mod dashboard;
 mod icons;
 mod monitor;
+mod results;
 use dashboard::{STATE, TAB};
 mod ui;
 mod update;
@@ -23,7 +24,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use ui::{ACTIVE, HITS, NAV};
+use ui::{HITS, NAV};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -40,6 +41,19 @@ fn wide(s: &str) -> Vec<u16> {
 }
 unsafe fn label(h: HWND, s: &str) {
     SetWindowTextW(h, wide(s).as_ptr());
+    if GetDlgCtrlID(h) == 7 {
+        ShowWindow(
+            h,
+            if s.is_empty() || TAB.get() != 50 {
+                SW_HIDE
+            } else {
+                SW_SHOWNA
+            },
+        );
+        if !s.is_empty() {
+            SetTimer(GetParent(h), 6, 3500, None);
+        }
+    }
 }
 unsafe fn input(h: HWND) -> String {
     let mut buf = vec![0; GetWindowTextLengthW(h) as usize + 1];
@@ -188,7 +202,7 @@ enum Event {
     Done(Result<Stats, String>),
     Synced(Result<usize, String>),
     Preview(usize, String),
-    Rows(usize, Result<Vec<Hit>, String>, Duration),
+    Rows(usize, Result<Vec<Hit>, String>, usize),
 }
 unsafe fn fixed_drives() -> Vec<PathBuf> {
     (b'A'..=b'Z')
@@ -196,6 +210,26 @@ unsafe fn fixed_drives() -> Vec<PathBuf> {
         .filter(|d| GetDriveTypeW(wide(d).as_ptr()) == 3)
         .map(Into::into)
         .collect()
+}
+fn scoped(text: &str, drive: &str) -> String {
+    let text = text.trim();
+    if text.is_empty()
+        || drive.is_empty()
+        || text.split_whitespace().any(|t| {
+            t.split_once(':')
+                .is_some_and(|(k, _)| k.eq_ignore_ascii_case("drive"))
+        })
+    {
+        text.to_owned()
+    } else {
+        format!("{text} {drive}")
+    }
+}
+#[test]
+fn empty_scope_has_no_results() {
+    assert_eq!(scoped("   ", "drive:C"), "");
+    assert_eq!(scoped("hello", "drive:C"), "hello drive:C");
+    assert_eq!(scoped("Drive:E hello", "drive:C"), "Drive:E hello");
 }
 unsafe fn apply_filter(edit: HWND, key: &str, token: &str) {
     let q = input(edit);
@@ -312,12 +346,6 @@ unsafe fn run() -> anyhow::Result<()> {
     SendMessageW(process_search, EM_SETMARGINS, 3, 0x80008);
     let scrollbar = child(56, w!("SCROLLBAR"), "", SBS_VERT as u32);
     let edit = child(1, w!("EDIT"), "", WS_TABSTOP | ES_AUTOHSCROLL as u32);
-    SendMessageW(
-        edit,
-        EM_SETCUEBANNER,
-        1,
-        w!("Search files and folders   ·   Try ext:pdf or ~report") as _,
-    );
     SendMessageW(edit, EM_SETMARGINS, 3, 0x80008);
     let drives = fixed_drives();
     let button = |id, t: &str| child(id, w!("BUTTON"), t, WS_TABSTOP | BS_OWNERDRAW as u32);
@@ -329,11 +357,8 @@ unsafe fn run() -> anyhow::Result<()> {
     let watch = Arc::new(AtomicUsize::new(0));
     let updater = button(54, concat!("Update  ·  ", env!("CARGO_PKG_VERSION")));
     let scan = button(2, "Refresh");
-    let prev = button(3, "Previous");
-    let next = button(4, "Next");
-    let reveal = button(6, "Show in folder");
     let tools = button(13, "Settings");
-    let preview_btn = button(16, "Preview  F3");
+    let preview_btn = button(16, "Preview");
     let pane = child(
         18,
         w!("EDIT"),
@@ -344,11 +369,7 @@ unsafe fn run() -> anyhow::Result<()> {
     let mut inspecting = false;
     let pane_title = child(31, w!("STATIC"), "", 0x80);
     let clear = button(32, "×");
-    let filters = [
-        button(33, "Type   ▾"),
-        button(34, "Size   ▾"),
-        button(35, "Modified   ▾"),
-    ];
+    let filter = button(33, "Filters  ▾");
     let roots: Vec<_> = (0..=drives.len().min(4))
         .map(|i| {
             let name = if i == 0 {
@@ -428,14 +449,6 @@ unsafe fn run() -> anyhow::Result<()> {
         0,
         SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
     );
-    let sort = button(12, "Sort   ▾");
-    let mut mode = 0;
-    let sorts = [
-        ("Sort   ▾", ""),
-        ("Newest first", "sort:new"),
-        ("Largest first", "sort:size"),
-        ("Name A–Z", "sort:name"),
-    ];
     SendMessageW(list, LB_SETITEMHEIGHT, 0, 34);
     let summary = |s: Stats| {
         format!(
@@ -453,6 +466,7 @@ unsafe fn run() -> anyhow::Result<()> {
             .unwrap_or_else(|_| "Choose Refresh to create your local filename index.".into()),
     );
     ShowWindow(hint, SW_HIDE);
+    ShowWindow(status, SW_HIDE);
     ShowWindow(h, SW_SHOW);
     SetFocus(edit);
     SetTimer(h, 1, 250, None);
@@ -481,7 +495,6 @@ unsafe fn run() -> anyhow::Result<()> {
             while let Ok(new) = queries.try_recv() {
                 job = new;
             }
-            let start = Instant::now();
             let result = if let Some(p) = job.1.strip_prefix(char::from(1)) {
                 duplicates(
                     &path,
@@ -493,10 +506,7 @@ unsafe fn run() -> anyhow::Result<()> {
                 query(&path, &job.1, job.2, Some((current.clone(), job.0)))
             }
             .map_err(|e| e.to_string());
-            if out
-                .send(Event::Rows(job.0, result, start.elapsed()))
-                .is_err()
-            {
+            if out.send(Event::Rows(job.0, result, job.2)).is_err() {
                 break;
             }
             PostMessageW(target as HWND, WM_TIMER, 1, 0);
@@ -507,14 +517,16 @@ unsafe fn run() -> anyhow::Result<()> {
     let mut updating = false;
     let mut ready = None::<update::Package>;
     let mut generation = 0;
-    let mut offset: usize = 0;
-    let mut due = Some(Instant::now());
+    let mut due = None::<Instant>;
+    let mut current_query = String::new();
+    let mut blocked = None;
     let mut syncing = false;
     // Let initial searches read before a large journal replay takes the write lock.
     let mut poll = Instant::now() + Duration::from_secs(2);
     let mut pending = false;
     let mut drive_changed = false;
-    let mut last = Vec::new();
+    let mut drive_scope = String::new();
+
     ui::LIST.set(list);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, nil(), 0, 0) > 0 {
@@ -549,8 +561,11 @@ unsafe fn run() -> anyhow::Result<()> {
                     ui::start_tab_fade(h, TAB.get());
                     TAB.set(id);
                     if id == 50 {
-                        let q = input(edit).to_ascii_lowercase();
-                        let drive = q.split_whitespace().find_map(|t| t.strip_prefix("drive:"));
+                        let q = scoped(&input(edit), &drive_scope).to_ascii_lowercase();
+                        let drive = q
+                            .split_whitespace()
+                            .find_map(|t| t.strip_prefix("drive:"))
+                            .or_else(|| drive_scope.strip_prefix("drive:"));
                         ui::DRIVE.set(
                             60 + drives
                                 .iter()
@@ -710,28 +725,25 @@ unsafe fn run() -> anyhow::Result<()> {
                     let width = x - l - 32 - pw;
                     let field = ui::field_left();
                     for (ctrl, a, b, w, ht) in [
-                        (edit, field + 36, 27, x - field - 100, 25),
-                        (clear, x - 56, 22, 35, 32),
-                        (filters[0], l + 16, 68, 155, 34),
-                        (filters[1], l + 174, 68, 110, 34),
-                        (filters[2], l + 287, 68, 135, 34),
-                        (sort, l + 425, 68, 145, 34),
-                        (preview_btn, x - 154, 68, 138, 34),
-                        (list, l + 16, 144, width, y - 221),
-                        (hint, l + 28, 150, width - 35, 48),
-                        (pane_title, x - pw + 10, 147, pw - 40, 47),
-                        (pane, x - pw + 10, 200, pw - 36, y - 287),
+                        (edit, field + 36, 27, x - field - 302, 25),
+                        (clear, x - 258, 22, 35, 32),
+                        (filter, x - 209, 18, 91, 40),
+                        (preview_btn, x - 110, 18, 94, 40),
+                        (list, l + 16, 108, width, y - 146),
+                        (hint, l + 28, 114, width - 35, 48),
+                        (pane_title, x - pw + 10, 111, pw - 40, 47),
+                        (pane, x - pw + 10, 164, pw - 36, y - 214),
                         (info, l + 16, y - 26, x - l - 432, 24),
-                        (status, l + 16, y - 64, x - l - 365, 25),
-                        (reveal, x - 330, y - 72, 136, 34),
-                        (prev, x - 189, y - 72, 98, 34),
-                        (next, x - 86, y - 72, 70, 34),
+                        (status, x - 406, y - 32, 390, 29),
                         (scan, 10, y - 106, 166, 32),
                         (tools, 10, y - 40, 166, 32),
                     ] {
                         let visible = search
                             && (![pane, pane_title].contains(&ctrl) || inspecting)
-                            && (ctrl != hint || HITS.with_borrow(|hits| hits.is_empty()))
+                            && (ctrl != hint
+                                || (!input(hint).is_empty()
+                                    && HITS.with_borrow(|hits| hits.count == 0)))
+                            && (ctrl != status || !input(status).is_empty())
                             && (expanded || ![tools, scan].contains(&ctrl));
                         layout.place(ctrl, a, b, w, ht, visible);
                     }
@@ -869,7 +881,7 @@ unsafe fn run() -> anyhow::Result<()> {
                         15 => "favorites",
                         _ => "exclude",
                     };
-                    let note = actions::library(h, tools, &db, key, edit, list)
+                    let note = actions::library(h, tools, &db, key, edit, list, &mut drive_scope)
                         .unwrap_or_else(|e| e.to_string());
                     if !note.is_empty() {
                         label(status, &note);
@@ -882,14 +894,7 @@ unsafe fn run() -> anyhow::Result<()> {
                         if inspecting && selected(list).is_none() {
                             SendMessageW(list, LB_SETCURSEL, 0, 0);
                         }
-                        label(
-                            preview_btn,
-                            if inspecting {
-                                "Hide   F3"
-                            } else {
-                                "Preview   F3"
-                            },
-                        );
+                        label(preview_btn, if inspecting { "Hide" } else { "Preview" });
                         if !inspecting {
                             label(pane, "");
                             label(pane_title, "");
@@ -943,54 +948,49 @@ unsafe fn run() -> anyhow::Result<()> {
                         label(status, "Select a file first");
                     }
                 }
-                12 => {
-                    mode = (mode + 1) % sorts.len();
-                    label(sort, sorts[mode].0);
-                    InvalidateRect(sort, nil(), 1);
-                    PostMessageW(h, ACTION, 1, 0);
-                }
-                20..=28 => {
-                    ACTIVE.set(msg.wParam);
-                    label(
-                        filters[0],
-                        &format!(
-                            "{}   ▾",
-                            if msg.wParam == 20 {
-                                "Type"
-                            } else {
-                                NAV[msg.wParam - 20].0
-                            }
-                        ),
-                    );
-                    PostMessageW(h, ACTION, 1, 0);
-                }
                 32 => {
                     label(edit, "");
-                    PostMessageW(h, ACTION, 20, 0);
                     SetFocus(edit);
                 }
                 33 => {
-                    let opts = NAV.map(|n| n.0.to_owned());
-                    let i = popup(h, filters[0], &opts);
-                    if i > 0 {
-                        PostMessageW(h, ACTION, 19 + i, 0);
-                    }
-                }
-                34 | 35 => {
-                    let (opts, key) = if msg.wParam == 34 {
-                        (
-                            ["Any size", "min:1mb", "min:100mb", "min:1gb", "max:1mb"],
+                    let menu = ["Type…", "Size…", "Modified…", "Sort…"].map(String::from);
+                    let (key, opts) = match popup(h, filter, &menu) {
+                        1 => ("type", NAV.iter().map(|v| (v.0, v.1)).collect::<Vec<_>>()),
+                        2 => (
                             "size",
-                        )
-                    } else {
-                        (
-                            ["Any date", "days:1", "days:7", "days:30", "days:365"],
+                            vec![
+                                ("Any size", ""),
+                                ("At least 1 MiB", "min:1mb"),
+                                ("At least 100 MiB", "min:100mb"),
+                                ("At least 1 GiB", "min:1gb"),
+                                ("Under 1 MiB", "max:1mb"),
+                            ],
+                        ),
+                        3 => (
                             "days",
-                        )
+                            vec![
+                                ("Any date", ""),
+                                ("Today", "days:1"),
+                                ("Last week", "days:7"),
+                                ("Last month", "days:30"),
+                                ("Last year", "days:365"),
+                            ],
+                        ),
+                        4 => (
+                            "sort",
+                            vec![
+                                ("Default", ""),
+                                ("Newest first", "sort:new"),
+                                ("Largest first", "sort:size"),
+                                ("Name A–Z", "sort:name"),
+                            ],
+                        ),
+                        _ => continue,
                     };
-                    let i = popup(h, filters[msg.wParam - 33], &opts.map(String::from));
+                    let labels = opts.iter().map(|v| v.0.to_string()).collect::<Vec<_>>();
+                    let i = popup(h, filter, &labels);
                     if i > 0 {
-                        apply_filter(edit, key, if i == 1 { "" } else { opts[i - 1] });
+                        apply_filter(edit, key, opts[i - 1].1);
                     }
                 }
                 60..=64 => {
@@ -1028,7 +1028,17 @@ unsafe fn run() -> anyhow::Result<()> {
                     };
                     // A drive change starts a new scope, even after scrolling or previewing a row.
                     drive_changed = true;
-                    apply_filter(edit, "drive", &value);
+                    drive_scope = value;
+                    if input(edit)
+                        .to_ascii_lowercase()
+                        .split_whitespace()
+                        .any(|v| v.starts_with("drive:"))
+                    {
+                        apply_filter(edit, "drive", "");
+                    } else {
+                        SetFocus(edit);
+                        PostMessageW(h, ACTION, 1, 0);
+                    }
                     PostMessageW(h, WM_TIMER, 1, 0);
                 }
                 9 => {
@@ -1041,11 +1051,14 @@ unsafe fn run() -> anyhow::Result<()> {
                         MB_OK,
                     );
                 }
-                1 | 3 | 4 | 41 => {
+                1 | 41 => {
                     if msg.wParam == 1 {
                         duplicate = None;
-                        let q = input(edit).to_ascii_lowercase();
-                        let drive = q.split_whitespace().find_map(|t| t.strip_prefix("drive:"));
+                        let q = scoped(&input(edit), &drive_scope).to_ascii_lowercase();
+                        let drive = q
+                            .split_whitespace()
+                            .find_map(|t| t.strip_prefix("drive:"))
+                            .or_else(|| drive_scope.strip_prefix("drive:"));
                         let choice = drives
                             .iter()
                             .position(|p| {
@@ -1060,25 +1073,40 @@ unsafe fn run() -> anyhow::Result<()> {
                             InvalidateRect(*ctl, nil(), 0);
                         }
                     }
-                    offset = match msg.wParam {
-                        3 => offset.saturating_sub(PAGE),
-                        4 => offset + PAGE,
-                        _ => 0,
-                    };
                     generation += 1;
                     latest.store(generation, Ordering::Relaxed);
-                    pending = true;
-                    due = Some(
-                        Instant::now()
-                            + Duration::from_millis(if msg.wParam == 1 && !drive_changed {
-                                45
-                            } else {
-                                0
-                            }),
-                    );
-                    SetTimer(h, 2, 50, None);
-                    EnableWindow(prev, 0);
-                    EnableWindow(next, 0);
+                    let query = if let Some(path) = &duplicate {
+                        format!("{}{}", char::from(1), path)
+                    } else {
+                        scoped(&input(edit), &drive_scope)
+                    };
+                    let immediate = std::mem::take(&mut drive_changed);
+                    current_query = query.trim().to_owned();
+                    blocked = None;
+                    due = None;
+                    KillTimer(h, 2);
+                    pending = false;
+                    HITS.set(results::Results::default());
+                    SendMessageW(list, LB_SETCOUNT, 0, 0);
+                    SendMessageW(list, LB_SETCURSEL, usize::MAX, 0);
+                    ShowWindow(hint, SW_HIDE);
+                    label(hint, "");
+                    label(status, "");
+                    preview_seq += 1;
+                    label(pane_title, "");
+                    label(pane, "");
+                    if !current_query.is_empty() {
+                        pending = true;
+                        due = Some(
+                            Instant::now()
+                                + Duration::from_millis(if msg.wParam == 1 && !immediate {
+                                    45
+                                } else {
+                                    0
+                                }),
+                        );
+                        SetTimer(h, 2, 50, None);
+                    }
                 }
                 2 => {
                     if let Some(flag) = &cancel {
@@ -1117,6 +1145,12 @@ unsafe fn run() -> anyhow::Result<()> {
                     });
                 }
                 6 | 42..=47 => {
+                    if input(edit).trim().is_empty()
+                        || (duplicate.is_none()
+                            && scoped(&input(edit), &drive_scope) != current_query)
+                    {
+                        continue;
+                    }
                     let action = match msg.wParam {
                         6 => FileAction::Reveal,
                         42 => {
@@ -1138,13 +1172,9 @@ unsafe fn run() -> anyhow::Result<()> {
                                 generation += 1;
                                 pending = false;
                                 due = None;
-                                let idx = SendMessageW(list, LB_GETCURSEL, 0, 0) as usize;
-                                let n = HITS.with_borrow_mut(|v| {
-                                    v.remove(idx);
-                                    v.len()
-                                });
-                                SendMessageW(list, LB_SETCOUNT, n, 0);
-                                SendMessageW(list, LB_SETCURSEL, usize::MAX, 0);
+                                HITS.set(results::Results::default());
+                                SendMessageW(list, LB_SETCOUNT, 0, 0);
+                                current_query.clear();
                                 PostMessageW(h, ACTION, 40, 0);
                                 label(status, "Deleted · refreshing");
                                 poll = Instant::now();
@@ -1166,6 +1196,11 @@ unsafe fn run() -> anyhow::Result<()> {
                 }
                 _ => (),
             }
+            continue;
+        }
+        if msg.message == WM_TIMER && msg.wParam == 6 {
+            KillTimer(h, 6);
+            label(status, "");
             continue;
         }
         if msg.message == WM_TIMER && msg.wParam == 5 {
@@ -1219,36 +1254,37 @@ unsafe fn run() -> anyhow::Result<()> {
                 due = None;
                 KillTimer(h, 2);
                 if db.exists() {
-                    label(
-                        status,
-                        if duplicate.is_some() {
-                            "Comparing contents..."
-                        } else {
-                            "Searching..."
-                        },
-                    );
-                    request.send((
-                        generation,
-                        if let Some(p) = &duplicate {
-                            format!("{}{}", char::from(1), p)
-                        } else {
-                            format!(
-                                "{} {} {}",
-                                input(edit),
-                                NAV[ACTIVE.get() - 20].1,
-                                sorts[mode].1
-                            )
-                        },
-                        offset,
-                    ))?;
+                    if duplicate.is_some() {
+                        label(status, "Comparing contents…");
+                    }
+                    request.send((generation, current_query.clone(), 0))?;
                 } else {
                     label(status, "No index yet");
                     label(hint, "Start by selecting Refresh in the sidebar.");
                     if TAB.get() == 50 {
                         ShowWindow(hint, SW_SHOW);
                     }
-                    EnableWindow(prev, 0);
-                    EnableWindow(next, 0);
+                    pending = false;
+                }
+            }
+            ui::FETCH_POSTED.set(false);
+            if TAB.get() == 50 && icons::collect_files() {
+                InvalidateRect(list, nil(), 0);
+            }
+            if TAB.get() == 50 && !pending && !current_query.is_empty() {
+                let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+                let mut bounds = RECT::default();
+                GetClientRect(list, &mut bounds);
+                let needed = HITS
+                    .with_borrow(|v| v.needed(top, (bounds.bottom.max(1) as usize).div_ceil(34)));
+                if let Some(base) = needed
+                    && blocked != Some(base)
+                {
+                    pending = true;
+                    request.send((generation, current_query.clone(), base))?;
+                }
+                if needed != blocked {
+                    blocked = None;
                 }
             }
             for event in rx.try_iter() {
@@ -1356,13 +1392,16 @@ unsafe fn run() -> anyhow::Result<()> {
                                         && TAB.get() == 50
                                         && duplicate.is_none()
                                         && !pending
-                                        && offset == 0
-                                        && mode == 0
+                                        && !input(edit).trim().is_empty()
                                         && SendMessageW(list, LB_GETTOPINDEX, 0, 0) == 0
                                         && SendMessageW(list, LB_GETCURSEL, 0, 0) < 0
                                         && !input(edit).contains("sort:")
                                     {
-                                        PostMessageW(h, ACTION, 1, 0);
+                                        generation += 1;
+                                        latest.store(generation, Ordering::Relaxed);
+                                        current_query = scoped(&input(edit), &drive_scope);
+                                        pending = true;
+                                        request.send((generation, current_query.clone(), 0))?;
                                     }
                                 }
                                 Err(e) => label(info, &format!("Updates paused   •   {e}")),
@@ -1390,115 +1429,86 @@ unsafe fn run() -> anyhow::Result<()> {
                             Err(e) => label(info, &e),
                         }
                     }
-                    Event::Rows(id, res, time) if id == generation => {
+                    Event::Rows(id, res, base) if id == generation => {
                         pending = false;
-                        let reset_scroll = std::mem::take(&mut drive_changed);
-                        if let Ok(found) = &res {
-                            let same = HITS.with_borrow(|v| {
-                                found.len().min(PAGE) == v.len()
-                                    && found.iter().zip(v).all(|(a, b)| {
-                                        a.path == b.path
-                                            && a.bytes == b.bytes
-                                            && a.modified == b.modified
-                                            && a.folder == b.folder
-                                    })
-                            });
-                            if !reset_scroll
-                                && duplicate.is_none()
-                                && same
-                                && !found.is_empty()
-                                && last == [offset, ACTIVE.get(), mode]
-                            {
-                                label(
-                                    status,
-                                    &format!(
-                                        "{}–{}    •    {:.1} ms",
-                                        offset + 1,
-                                        offset + found.len().min(PAGE),
-                                        time.as_secs_f64() * 1000.
-                                    ),
-                                );
-                                EnableWindow(prev, (offset > 0) as _);
-                                EnableWindow(next, (found.len() > PAGE) as _);
-                                continue;
-                            }
-                            last = vec![offset, ACTIVE.get(), mode];
-                        }
-                        SendMessageW(list, WM_SETREDRAW, 0, 0);
-                        let selected = if reset_scroll {
-                            0
-                        } else {
-                            SendMessageW(list, LB_GETCURSEL, 0, 0)
-                        };
-                        SendMessageW(list, LB_SETCOUNT, 0, 0);
-                        HITS.with_borrow_mut(|v| v.clear());
                         match res {
-                            Ok(mut found) => {
-                                EnableWindow(prev, (offset > 0) as _);
-                                EnableWindow(next, (found.len() > PAGE) as _);
-                                found.truncate(PAGE);
-                                let n = found.len();
-                                HITS.set(found);
-                                SendMessageW(list, LB_SETCOUNT, n, 0);
-                                if n > 0 && reset_scroll {
-                                    SendMessageW(list, LB_SETTOPINDEX, 0, 0);
+                            Ok(rows) => {
+                                let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+                                let selected = SendMessageW(list, LB_GETCURSEL, 0, 0);
+                                let old = SendMessageW(list, LB_GETCOUNT, 0, 0) as usize;
+                                // Don't replace the target of a selection made while a
+                                // live refresh was running. A cache miss still needs loading.
+                                if base == 0
+                                    && old > 0
+                                    && (selected >= 0 || top != 0)
+                                    && HITS.with_borrow(|v| v.get(0).is_some())
+                                {
+                                    continue;
                                 }
-                                if n > 0 && (GetFocus() == list || inspecting) {
-                                    SendMessageW(
-                                        list,
-                                        LB_SETCURSEL,
-                                        selected.max(0).min(n as isize - 1) as _,
-                                        0,
+                                let n = HITS.with_borrow_mut(|v| {
+                                    if base == 0 && old > 0 && v.get(0).is_some() {
+                                        v.invalidate_tail();
+                                    }
+                                    v.insert(base, rows, top);
+                                    v.count
+                                });
+                                if n != old {
+                                    SendMessageW(list, LB_SETCOUNT, n, 0);
+                                    let sel = if old == 0
+                                        && n > 0
+                                        && (inspecting || GetFocus() == list)
+                                    {
+                                        0
+                                    } else {
+                                        selected
+                                    };
+                                    if sel >= 0 && (sel as usize) < n {
+                                        SendMessageW(list, LB_SETCURSEL, sel as usize, 0);
+                                    }
+                                    if n > 0 {
+                                        SendMessageW(list, LB_SETTOPINDEX, top.min(n - 1), 0);
+                                    }
+                                }
+                                if n == 0 {
+                                    label(
+                                        hint,
+                                        "No matches. Try a shorter name or clear a filter.",
                                     );
+                                } else {
+                                    label(hint, "");
                                 }
-                                label(hint, "No matches. Try a shorter name or clear a filter.");
                                 ShowWindow(
                                     hint,
                                     if n == 0 && TAB.get() == 50 {
-                                        SW_SHOW
+                                        SW_SHOWNA
                                     } else {
                                         SW_HIDE
                                     },
                                 );
-                                label(
-                                    status,
-                                    &format!(
-                                        "{}    •    {:.1} ms",
-                                        if n == 0 {
-                                            "No matches".into()
-                                        } else {
-                                            format!("{}–{}", offset + 1, offset + n)
-                                        },
-                                        time.as_secs_f64() * 1000.
-                                    ),
-                                );
+                                if duplicate.is_some() {
+                                    label(status, "Identical files");
+                                }
+                                if inspecting
+                                    && (old == 0
+                                        || (selected >= 0
+                                            && (selected as usize) / PAGE == base / PAGE))
+                                {
+                                    PostMessageW(h, ACTION, 40, 0);
+                                }
                             }
                             Err(e) => {
-                                label(hint, &e);
-                                if TAB.get() == 50 {
-                                    ShowWindow(hint, SW_SHOW);
+                                blocked = Some(base);
+                                if HITS.with_borrow(|v| v.count == 0) {
+                                    label(hint, &e);
+                                    if TAB.get() == 50 {
+                                        ShowWindow(hint, SW_SHOWNA);
+                                    }
+                                } else {
+                                    label(status, &e);
                                 }
-                                label(status, "Check filters");
                             }
                         }
-                        SendMessageW(list, WM_SETREDRAW, 1, 0);
-                        if TAB.get() != 50 {
-                            ShowWindow(list, SW_HIDE);
-                        }
-                        InvalidateRect(list, nil(), 1);
-                        InvalidateRect(h, nil(), 0);
-                        if inspecting {
-                            PostMessageW(h, ACTION, 40, 0);
-                        }
-                        if duplicate.is_some() {
-                            label(
-                                status,
-                                &format!(
-                                    "Identical files: {} on page",
-                                    HITS.with_borrow(|v| v.len())
-                                ),
-                            );
-                        }
+                        InvalidateRect(list, nil(), 0);
                     }
                     _ => (),
                 }
@@ -1571,12 +1581,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     let (key, val) = if msg.wParam == 66 {
                         ("favorites", selected(list).unwrap_or_default())
                     } else {
-                        (
-                            "saved",
-                            format!("{} {}", input(edit), NAV[ACTIVE.get() - 20].1)
-                                .trim()
-                                .into(),
-                        )
+                        ("saved", scoped(&input(edit), &drive_scope))
                     };
                     label(
                         status,
@@ -1593,7 +1598,6 @@ unsafe fn run() -> anyhow::Result<()> {
                         PostMessageW(h, ACTION, 19, 0);
                         continue;
                     }
-                    PostMessageW(h, ACTION, 20, 0);
                     SetFocus(edit);
                     label(edit, "");
                     continue;
@@ -1602,7 +1606,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     if msg.hwnd == edit
                         && !pending
                         && due.is_none()
-                        && !HITS.with_borrow(|v| v.is_empty()) =>
+                        && HITS.with_borrow(|v| v.get(0).is_some()) =>
                 {
                     SetFocus(list);
                     SendMessageW(list, LB_SETCURSEL, 0, 0);

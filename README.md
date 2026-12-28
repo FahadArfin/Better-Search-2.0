@@ -2,7 +2,7 @@
 
 A native Windows file finder written in Rust. Search a disk-backed index, monitor NTFS changes and inspect results without keeping millions of names in the application heap.
 
-[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.7/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.7)
+[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.8/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.8)
 
 ![Graphite desktop with a sample directory](preview.png)
 
@@ -89,7 +89,7 @@ Each index command replaces the live index. Use non-overlapping roots. The exclu
 - [Batched directory metadata](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_both_dir_info) lets the normal scanner store parent paths once. It skips inaccessible entries, invalid Unicode names, link-like reparse subtrees and its own database folder. A skipped directory can represent many files.
 - [SQLite FTS5](https://sqlite.org/fts5.html#the_trigram_tokenizer) accelerates literal substring queries from three characters. Shorter literal terms scan names with ASCII case folding. Path-only queries, compound sorts and deep pages can be slower.
 - The [SQLite cache target](https://sqlite.org/pragma.html#pragma_cache_size) defaults to 1 MiB per reader. Live updates use twice the setting and builds use four times it. GUI options range from 1–8 MiB and the CLI accepts 1–32 MiB. Windows file caching, large changed directories, temporary buffers and native controls are additional memory. These settings do not cap total process RAM.
-- NTFS compression is attempted by default for regular rebuilds. Unsupported volumes retain an uncompressed database. A page holds 200 results. No service continues after exit.
+- NTFS compression is attempted by default for regular rebuilds. Unsupported volumes retain an uncompressed database. Search opens empty. A sidebar drive scopes your next query without putting a drive token in the text box. Filters includes type, size, date and sorting options. The desktop list loads 200 rows at a time as you scroll and keeps at most three batches. Right-click a result for Show in folder. Windows supplies file icons by extension, with distinct badges for common formats and fallbacks. No service continues after exit.
 
 ## Measurements on one Windows PC
 

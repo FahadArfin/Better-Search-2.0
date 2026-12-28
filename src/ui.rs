@@ -1,8 +1,8 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 thread_local! {
- pub static ACTIVE:Cell<usize>=const{Cell::new(20)};
- pub static HITS:RefCell<Vec<Hit>>=const{RefCell::new(Vec::new())};
+ pub static FETCH_POSTED:Cell<bool>=const{Cell::new(false)};
+ pub static HITS:RefCell<results::Results>=RefCell::new(results::Results::default());
 }
 pub const NAV: [(&str, &str, &str); 9] = [
     ("Everything", "", ""),
@@ -252,28 +252,28 @@ unsafe fn surface(dc: HDC, x: i32, y: i32) {
     let w = x - l - 32 - pw;
     fill(
         dc,
-        rect(field_left(), 16, x - field_left() - 16, 44),
+        rect(field_left(), 16, x - field_left() - 218, 44),
         if THEME.get() == 2 { line } else { 0x75828d },
         7,
     );
     fill(
         dc,
-        rect(field_left() + 1, 17, x - field_left() - 18, 42),
+        rect(field_left() + 1, 17, x - field_left() - 220, 42),
         panel,
         6,
     );
     icon(dc, rect(field_left() + 15, 16, 24, 44), "\u{e721}", muted);
-    fill(dc, rect(l + 16, 110, w, 34), panel, 0);
+    fill(dc, rect(l + 16, 74, w, 34), panel, 0);
     let mut bounds = RECT::default();
     GetClientRect(LIST.get(), &mut bounds);
     let (col, date, sz) = columns(bounds.right.max(1));
     for (a, t) in [(12, "Name"), (col, "Folder"), (sz, "Size")] {
-        text(dc, rect(l + 16 + a, 110, 90, 34), t, muted, 14, true);
+        text(dc, rect(l + 16 + a, 74, 90, 34), t, muted, 14, true);
     }
     if date != sz {
         text(
             dc,
-            rect(l + 16 + date, 110, 105, 34),
+            rect(l + 16 + date, 74, 105, 34),
             "Modified",
             muted,
             14,
@@ -281,18 +281,17 @@ unsafe fn surface(dc: HDC, x: i32, y: i32) {
         );
     }
     if pw > 0 {
-        fill(dc, rect(x - pw - 5, 110, pw - 11, y - 188), panel, 0);
-        fill(dc, rect(x - pw - 5, 110, 1, y - 188), line, 0);
+        fill(dc, rect(x - pw - 5, 74, pw - 11, y - 112), panel, 0);
+        fill(dc, rect(x - pw - 5, 74, 1, y - 112), line, 0);
         text(
             dc,
-            rect(x - pw + 10, 110, pw - 48, 36),
+            rect(x - pw + 10, 74, pw - 48, 36),
             "Preview",
             accent,
             16,
             true,
         );
     }
-    fill(dc, rect(l, y - 74, x - l, 1), line, 0);
     fill(dc, rect(l, y - 35, x - l, 1), line, 0);
     if x - l > 730 {
         text(
@@ -365,32 +364,20 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
     if id == 8 {
         fill(dc, r, if pressed { selected } else { panel }, 0);
         HITS.with_borrow(|hits| {
-            if let Some(hit) = hits.get(d.itemID as usize) {
+            let index = d.itemID as usize;
+            if index < hits.count
+                && (hits.get(index).is_none()
+                    || (index % PAGE >= PAGE - 16
+                        && index + 16 < hits.count
+                        && hits.get(index + 16).is_none()))
+                && !FETCH_POSTED.replace(true)
+            {
+                PostMessageW(GetParent(d.hwndItem), WM_TIMER, 1, 0);
+            }
+            if let Some(hit) = hits.get(index) {
                 let (dir, name) = hit.path.rsplit_once('\\').unwrap_or(("", &hit.path));
                 let (col, modified, sz_col) = columns(x);
-                let (glyph, tint) = if hit.folder {
-                    ("\u{e8b7}", 0xe2b24b)
-                } else {
-                    match name
-                        .rsplit('.')
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .as_str()
-                    {
-                        "rs" | "js" | "ts" | "py" | "cpp" => ("\u{e943}", 0x92b4ed),
-                        "jpg" | "png" | "webp" => ("\u{eb9f}", 0x78c6af),
-                        "pdf" => ("\u{ea90}", 0xed8378),
-                        "exe" => ("\u{e71d}", 0x87b9ee),
-                        _ => ("\u{e8a5}", muted),
-                    }
-                };
-                icon(
-                    dc,
-                    rect(12, y, 24, ht),
-                    glyph,
-                    if THEME.get() == 2 { accent } else { tint },
-                );
+                icons::file(dc, 12, y + (ht - 20) / 2, name, hit.folder);
                 text(dc, rect(41, y, col - 49, ht), name, fg, 15, pressed);
                 text(
                     dc,
@@ -443,6 +430,14 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
             mix(bg, selected, if active { 1. - amount } else { amount }),
             6,
         );
+    } else if matches!(id, 16 | 33) {
+        fill(dc, r, if active || hot { accent } else { line }, 7);
+        fill(
+            dc,
+            rect(1, 1, x - 2, ht - 2),
+            if id == 16 || hot { selected } else { panel },
+            6,
+        );
     } else if active || hot {
         fill(dc, r, selected, 6);
     }
@@ -484,6 +479,15 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
             if active { accent } else { muted },
         );
         text(dc, rect(43, 0, x - 46, ht), &title, ink, 16, active);
+    } else if id == 16 {
+        text(
+            dc,
+            rect(if PREVIEW.get() { 30 } else { 20 }, 0, x - 20, ht),
+            &title,
+            ink,
+            15,
+            true,
+        );
     } else {
         text(dc, rect(10, 0, x - 12, ht), &title, ink, 15, active);
     }

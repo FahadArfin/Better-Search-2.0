@@ -45,14 +45,17 @@ pub unsafe fn menu(h: HWND, list: HWND, l: LPARAM) -> Option<FileAction> {
     } else {
         let mut pt = point;
         ScreenToClient(list, &mut pt);
-        let row = SendMessageW(
-            list,
-            LB_ITEMFROMPOINT,
-            0,
-            ((pt.y as isize) << 16) | (pt.x as u16 as isize),
-        );
+        // LB_ITEMFROMPOINT truncates the index to 16 bits. Resolve the full
+        // virtual row before offering any file operations.
+        let mut bounds = RECT::default();
+        GetClientRect(list, &mut bounds);
+        let height = SendMessageW(list, LB_GETITEMHEIGHT, 0, 0);
+        if height <= 0 || PtInRect(&bounds, pt) == 0 {
+            return None;
+        }
+        let row = SendMessageW(list, LB_GETTOPINDEX, 0, 0) + pt.y as isize / height;
         let mut r = RECT::default();
-        if row >> 16 != 0
+        if row < 0
             || SendMessageW(list, LB_GETITEMRECT, row as _, &mut r as *mut _ as _) < 0
             || PtInRect(&r, pt) == 0
         {
@@ -67,7 +70,7 @@ pub unsafe fn menu(h: HWND, list: HWND, l: LPARAM) -> Option<FileAction> {
     let choices = [
         (Open, "&Open\tEnter"),
         (With, "Open &with…"),
-        (Reveal, "Open file &location\tCtrl+Enter"),
+        (Reveal, "Show in &folder\tCtrl+Enter"),
         (Copy, "&Copy file\tCtrl+Shift+C"),
         (Path, "Copy &path\tCtrl+C"),
         (Delete, "&Delete…\tDel"),
