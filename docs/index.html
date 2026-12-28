@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Better Search 2.0 — Windows file search with a disk-backed index</title>
+<meta name="description" content="Search millions of file names, preview documents and explore disk usage in a native Windows app built with Rust and SQLite.">
+<meta name="theme-color" content="#080e16">
+<meta property="og:image" content="https://fahadarfin.github.io/Better-Search-2.0/assets/search.png">
+<link rel="icon" href="assets/better-search.ico">
+<link rel="stylesheet" href="style.css">
+<script defer src="site.js"></script>
+</head>
+<body>
+<header>
+<a class="brand" href="./"><img src="assets/better-search.ico" width="32" height="32" alt="">Better Search <small>2.0</small></a>
+<nav><a href="#tour">Tour</a><a href="#memory">Memory</a><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/GUIDE.md">Guide</a><a href="https://github.com/FahadArfin/Better-Search-2.0">GitHub ↗</a></nav>
+</header>
+<main>
+<section class="hero">
+<svg id="terrain" viewBox="0 0 1500 740" preserveAspectRatio="none" aria-hidden="true"></svg>
+<div class="eyebrow"><i></i> Windows x64 &nbsp; / &nbsp; v0.4.17 preview</div>
+<h1>Find your files.<br><span>Keep your RAM.</span></h1>
+<p>Search millions of filenames with a local index that lives on disk. Preview files, map storage and inspect running apps in one Windows desktop.</p>
+<div class="actions">
+<a class="download" href="https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.17/better-search.exe"><svg viewBox="0 0 20 20" aria-hidden="true"><path fill="currentColor" stroke="none" d="M1 2.9 9 1.8V9H1zm9.4-1.3L19 .4V9h-8.6zM1 10.4h8v7.2l-8-1.1zm9.4 0H19V19l-8.6-1.2z"/></svg>Download for Windows</a>
+<a class="secondary" href="#memory">See benchmarks ↓</a>
+</div>
+<small>Portable · Unsigned preview · <a href="https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.17">CLI &amp; checksums ↗</a></small>
+</section>
+<section id="tour" aria-label="Desktop tour">
+<div class="switch" role="group" aria-label="Choose screenshot">
+<button aria-pressed="true" data-view="search"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>Search</button>
+<button aria-pressed="false" data-view="storage"><svg viewBox="0 0 24 24"><path d="M10 3a9 9 0 1 0 11 11H10zM14 2v8h8a10 10 0 0 0-8-8z"/></svg>Storage</button>
+<button aria-pressed="false" data-view="system"><svg viewBox="0 0 24 24"><path d="M1 12h6l3-9 4 18 3-9h6"/></svg>System</button>
+</div>
+<figure>
+<a id="zoom" href="assets/search.png"><img id="screen" width="1204" height="791" src="assets/search.png" alt="Atlas search results and a first-page PDF preview"></a>
+<figcaption aria-live="polite">Filter by extension, size or date. Press F3 to preview the selected file.</figcaption>
+</figure>
+</section>
+<section id="memory">
+<div class="eyebrow">Field test &nbsp; / &nbsp; Windows 11</div>
+<h2>How much memory?</h2>
+<p>We sampled both apps on one PC every second for 60 readings. Better Search had 7.43 million entries across two drives.</p>
+<div class="chart">
+<div class="switch" role="group" aria-label="Memory metric">
+<button aria-pressed="true" data-metric="working">Working set</button>
+<button aria-pressed="false" data-metric="private">Private bytes</button>
+</div>
+<div aria-live="polite">
+<div class="line">Better Search 0.4.15 <strong>41.5 MiB</strong></div>
+<div class="track"><b style="width:4.61%"></b></div>
+<div class="line">Everything 1.4.1.1022 <strong>838.5 MiB</strong></div>
+<div class="track"><b style="width:93.17%"></b></div>
+<div class="line">Everything service <strong>4.5 MiB</strong></div>
+<div class="track"><b style="width:0.5%"></b></div>
+<small id="note">Median resident memory, including shared pages. Scale 0–900 MiB.</small>
+</div>
+</div>
+<p class="fine">Better Search was on System. Everything was in the background. Uptime and index coverage may differ. Windows can cache files outside these processes. These readings describe one session.</p>
+<div class="links"><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/docs/benchmarks/README.md">Read the method ↗</a><a href="benchmarks/samples.csv" download>Raw CSV ↓</a><a href="benchmarks/measure.ps1" download>PowerShell sampler ↓</a></div>
+</section>
+<section class="start">
+<div class="eyebrow">Quick start</div>
+<h2>Try a search.</h2>
+<p>Run the app as a normal user. Choose <b>Refresh</b> to build your local index, then type a query like these.</p>
+<div><code>report ext:pdf,docx</code>Reports in two formats</div>
+<div><code>path:downloads days:7 sort:new</code>Recent downloads</div>
+<div><code>drive:E type:video min:1gb</code>Large videos on E</div>
+</section>
+</main>
+<footer>Better Search 2.0 <a href="https://github.com/FahadArfin/Better-Search-2.0/issues">Report an issue ↗</a></footer>
+</body>
+</html>
