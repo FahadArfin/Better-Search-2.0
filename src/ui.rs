@@ -67,7 +67,7 @@ pub unsafe fn fill(dc: HDC, r: RECT, color: u32, radius: i32) {
 pub unsafe fn text(dc: HDC, r: RECT, t: &str, color: u32, sz: i32, bold: bool) {
     draw_face(dc, r, t, color, sz, bold, w!("Segoe UI Variable Text"));
 }
-unsafe fn icon(dc: HDC, r: RECT, t: &str, color: u32) {
+pub unsafe fn icon(dc: HDC, r: RECT, t: &str, color: u32) {
     draw_face(dc, r, t, color, 17, false, w!("Segoe MDL2 Assets"));
 }
 unsafe fn draw_face(

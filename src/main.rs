@@ -5,6 +5,7 @@ mod actions;
 mod shell;
 use shell::FileAction;
 mod dashboard;
+mod icons;
 mod monitor;
 use dashboard::{STATE, TAB};
 mod ui;
@@ -1045,6 +1046,9 @@ unsafe fn run() -> anyhow::Result<()> {
             continue;
         }
         if msg.message == WM_TIMER {
+            if TAB.get() == 52 && STATE.with_borrow_mut(|b| b.icons.collect()) {
+                InvalidateRect(h, nil(), 0);
+            }
             if !closing && !syncing && cancel.is_none() && db.exists() && Instant::now() >= poll {
                 syncing = true;
                 let out = send.clone();

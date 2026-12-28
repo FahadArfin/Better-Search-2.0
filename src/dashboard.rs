@@ -19,6 +19,7 @@ enum Jump {
 }
 #[derive(Default)]
 pub struct Board {
+    pub icons: icons::Icons,
     pub folder: Folder,
     pub error: String,
     pub system: monitor::Sample,
@@ -36,6 +37,7 @@ pub struct Board {
 impl Board {
     pub fn reset(&mut self) {
         self.targets.clear();
+        self.icons = icons::Icons::default();
         self.hover = None;
         self.focus = None;
         self.samples.clear();
@@ -536,6 +538,22 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
 fn percent(v: Option<f64>) -> String {
     v.map(|x| format!("{x:.1}%")).unwrap_or_else(|| "—".into())
 }
+// Fixed thresholds keep the same load color across pages and sort orders.
+fn heat(value: Option<f64>, memory: bool) -> usize {
+    let limits = if memory {
+        [1., 3., 6., 12.]
+    } else {
+        [2., 10., 25., 50.]
+    };
+    limits.iter().filter(|&&v| value.unwrap_or(0.) >= v).count()
+}
+fn thermal(level: usize) -> u32 {
+    if ui::THEME.get() == 2 {
+        [0xffffff, 0xffefc8, 0xffd299, 0xffb292, 0xff9999][level]
+    } else {
+        [0x1c1f22, 0x493b22, 0x754022, 0x963e2a, 0xa32236][level]
+    }
+}
 unsafe fn system(dc: HDC, x: i32, y: i32, b: &mut Board) {
     let [_, card, ink, muted, accent, _, line, _] = colors();
     let s = &b.system;
@@ -661,6 +679,8 @@ unsafe fn system(dc: HDC, x: i32, y: i32, b: &mut Board) {
     b.page = b.page.min(s.processes.len().saturating_sub(1) / cap);
     let metric = if b.metric == 0 { 2 } else { b.metric };
     let start = b.page * cap;
+    b.icons
+        .retain(&s.processes[start..(start + cap).min(s.processes.len())]);
     let maximum = s.processes.first().map_or(1, |p| p.bytes).max(1);
     text(dc, rect(46, 330, x - 580, 32), "Processes", ink, 18, true);
     text(dc, rect(x - 527, 330, 78, 32), "PID", muted, 14, true);
@@ -685,7 +705,15 @@ unsafe fn system(dc: HDC, x: i32, y: i32, b: &mut Board) {
         if b.hover == Some(cmd) || b.focus == Some((p.pid, p.created)) {
             fill(dc, row, colors()[5], 3);
         }
-        text(dc, rect(46, top, x - 581, 31), &p.name, ink, 15, false);
+        b.icons.draw(dc, 46, top + 7, p);
+        text(dc, rect(72, top, x - 607, 31), &p.name, ink, 15, false);
+        let mem = Some(100. * p.bytes as f64 / s.memory as f64);
+        let levels = [heat(p.cpu, false), heat(mem, true), heat(p.gpu, false)];
+        for (left, width, idx) in [(x - 447, 100, 0), (x - 337, 100, 2), (x - 227, 180, 1)] {
+            if levels[idx] > 0 {
+                fill(dc, rect(left, top + 1, width, 29), thermal(levels[idx]), 4);
+            }
+        }
         text(
             dc,
             rect(x - 527, top, 78, 31),
@@ -733,6 +761,23 @@ unsafe fn system(dc: HDC, x: i32, y: i32, b: &mut Board) {
             );
         }
     }
+    text(dc, rect(x - 491, y - 62, 50, 32), "Low", muted, 14, false);
+    for i in 1..=4 {
+        fill(
+            dc,
+            rect(x - 465 + i * 18, y - 52, 16, 12),
+            thermal(i as usize),
+            2,
+        );
+    }
+    text(
+        dc,
+        rect(x - 367, y - 62, 100, 32),
+        "High load",
+        muted,
+        14,
+        false,
+    );
     let detail = match b.focus {
         None => "Select a chart to sort or click a process to follow its live usage.".into(),
         Some(key) => s
@@ -755,7 +800,7 @@ unsafe fn system(dc: HDC, x: i32, y: i32, b: &mut Board) {
     text(dc, rect(49, y - 107, x - 100, 36), &detail, ink, 15, true);
     text(
         dc,
-        rect(49, y - 62, 260, 32),
+        rect(49, y - 62, 200, 32),
         &format!(
             "{}–{} of {}",
             (start + 1).min(s.processes.len()),
@@ -847,4 +892,13 @@ mod tests {
             assert_eq!(b.focus, expected);
         }
     }
+}
+
+#[test]
+fn heat_scales_are_absolute() {
+    assert_eq!(heat(None, false), 0);
+    assert_eq!(heat(Some(1.9), false), 0);
+    assert_eq!(heat(Some(50.), false), 4);
+    assert_eq!(heat(Some(12.), true), 4);
+    assert_eq!(heat(Some(2.), true), 1);
 }
