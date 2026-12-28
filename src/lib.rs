@@ -1,4 +1,7 @@
 mod live;
+mod settings;
+pub use settings::{cache, compress, lines, save_lines, toggle};
+use settings::{excluded, tune};
 mod ntfs;
 use anyhow::{Result, ensure};
 pub use live::sync;
@@ -47,6 +50,7 @@ struct Scan<'a> {
     buf: Vec<u64>,
     progress: &'a mut dyn FnMut(Stats) -> bool,
     batch: bool,
+    skip: Vec<String>,
 }
 impl Scan<'_> {
     fn walk(&mut self, root: PathBuf, id: i64, drive: &str) -> Result<()> {
@@ -70,7 +74,9 @@ impl Scan<'_> {
                     self.stats.skipped += 1;
                     return Ok(());
                 }
-                if e.kind == 1 && path.join(&e.name) == self.db {
+                if e.kind != 0
+                    && (path.join(&e.name) == self.db || excluded(&path.join(&e.name), &self.skip))
+                {
                     return Ok(());
                 }
                 let id = add(self.c, parent, &e)?;
@@ -122,6 +128,7 @@ pub fn build(
  CREATE TABLE volumes(drive TEXT PRIMARY KEY,journal INTEGER,cursor INTEGER);
  CREATE TABLE stats(entries INTEGER,skipped INTEGER,scope TEXT);
  BEGIN;")?;
+    tune(&c, db, 4)?;
     let mut scan = Scan {
         c: &c,
         db: dir,
@@ -129,8 +136,10 @@ pub fn build(
         buf: vec![0; 8192],
         progress: &mut progress,
         batch: true,
+        skip: lines(db, "exclude"),
     };
     for (i, root) in roots.iter().enumerate() {
+        ensure!(!excluded(root, &scan.skip), "Root excluded");
         let drive = root
             .ancestors()
             .last()
@@ -164,12 +173,18 @@ pub fn build(
     ensure!(progress(stats), "Cancelled");
     c.close().map_err(|(_, e)| e)?;
     fs::File::options().write(true).open(&tmp)?.sync_all()?;
+    if lines(db, "compression").first().is_none_or(|v| v != "off")
+        && let Err(e) = compress(&tmp, true)
+    {
+        eprintln!("NTFS compression unavailable: {e}");
+    }
     tmp.persist(db)?;
     Ok(stats)
 }
 fn reader(db: &Path) -> Result<Connection> {
     let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     c.execute_batch("PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;")?;
+    tune(&c, db, 1)?;
     Ok(c)
 }
 pub fn stats(db: &Path) -> Result<Stats> {

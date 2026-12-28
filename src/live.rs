@@ -56,7 +56,10 @@ impl Scan<'_> {
             .collect::<rusqlite::Result<HashMap<_, _>>>()?;
         let mut new = Vec::new();
         ntfs::entries(&file, &mut self.buf, |e| {
-            if e.name.is_empty() || (e.kind == 1 && path.join(&e.name) == self.db) {
+            if e.name.is_empty()
+                || (e.kind != 0
+                    && (path.join(&e.name) == self.db || excluded(&path.join(&e.name), &self.skip)))
+            {
                 return Ok(());
             }
             if let Some(&(id, kind, size, modified)) = old.get(&e.name) {
@@ -100,6 +103,7 @@ pub fn sync(db: &Path) -> Result<usize> {
     let _guard = lock(db)?;
     let mut c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     c.execute_batch("PRAGMA cache_size=-4096; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;")?;
+    tune(&c, db, 2)?;
     let volumes = c
         .prepare("SELECT drive,journal,cursor FROM volumes")?
         .query_map([], |r| {
@@ -133,6 +137,7 @@ pub fn sync(db: &Path) -> Result<usize> {
                 buf: vec![0; 8192],
                 progress: &mut |_| true,
                 batch: false,
+                skip: lines(db, "exclude"),
             };
             for frn in parents {
                 let dirs = tx
