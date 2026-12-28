@@ -2,6 +2,8 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use better_search::*;
 mod actions;
+mod shell;
+use shell::FileAction;
 mod dashboard;
 mod monitor;
 use dashboard::{STATE, TAB};
@@ -50,6 +52,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             PostMessageW(h, ACTION, 53, l);
             0
         }
+        WM_CONTEXTMENU if GetDlgCtrlID(w as HWND) == 8 => {
+            PostMessageW(h, ACTION, 42, l);
+            0
+        }
         WM_HOTKEY => {
             PostMessageW(h, ACTION, 19, 0);
             0
@@ -91,7 +97,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             if id == 8 && w >> 16 == LBN_SELCHANGE as usize {
                 PostMessageW(h, ACTION, 40, 0);
             } else if id == 8 && w >> 16 == LBN_DBLCLK as usize {
-                PostMessageW(h, ACTION, 6, 0);
+                PostMessageW(h, ACTION, 43, 0);
             } else if l != 0
                 && ((id == 1 && w >> 16 == EN_CHANGE as usize)
                     || (id != 1 && id != 8 && w >> 16 == 0))
@@ -145,6 +151,7 @@ unsafe fn fixed_drives() -> Vec<PathBuf> {
         .collect()
 }
 unsafe fn run() -> anyhow::Result<()> {
+    let _apartment = shell::Apartment::init()?;
     let db = database()?;
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mft")) {
         let total = build_mft(&db, &fixed_drives())?;
@@ -673,7 +680,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     MessageBoxW(
                         h,
                         w!(
-                            "Prefix ~ for one typo. Both scan methods use the same live database.\nCtrl+Alt+Space switches to compact mode. F3 previews.\nCtrl+D saves a search. Ctrl+B pins a result.\n\next:pdf,docx    •    type:folder    •    drive:E\npath:downloads    •    days:7    •    min:5mb    •    max:2gb\nsort:new    •    sort:name    •    sort:size\n\nExample    invoice ext:pdf days:90\n\nCtrl+F focuses search. Esc clears it. Enter shows the item. Ctrl+C copies a selected path.\nSorting broad results can take longer."
+                            "Prefix ~ for one typo. Both scan methods use the same live database.\nCtrl+Alt+Space switches to compact mode. F3 previews.\nCtrl+D saves a search. Ctrl+B pins a result.\n\next:pdf,docx    •    type:folder    •    drive:E\npath:downloads    •    days:7    •    min:5mb    •    max:2gb\nsort:new    •    sort:name    •    sort:size\n\nExample    invoice ext:pdf days:90\n\nCtrl+F focuses search. Esc clears it. Enter opens. Ctrl+Enter reveals. Alt+Enter shows properties. Ctrl+Shift+C copies the file. Ctrl+C copies a selected path.\nSorting broad results can take longer."
                         ),
                         w!("Filter guide"),
                         MB_OK,
@@ -736,26 +743,52 @@ unsafe fn run() -> anyhow::Result<()> {
                         let _ = tx.send(Event::Done(res.map_err(|e| e.to_string())));
                     });
                 }
-                6 => {
-                    let idx = SendMessageW(list, LB_GETCURSEL, 0, 0);
-                    if let Some(p) =
-                        HITS.with_borrow(|v| v.get(idx as usize).map(|a| a.path.clone()))
-                    {
-                        if !std::path::Path::new(&p).exists()
-                            || std::process::Command::new(
-                                std::env::var_os("WINDIR")
-                                    .map(PathBuf::from)
-                                    .unwrap_or_default()
-                                    .join("explorer.exe"),
-                            )
-                            .arg(format!("/select,{p}"))
-                            .spawn()
-                            .is_err()
-                        {
-                            label(status, "Unavailable. Refresh the index.");
+                6 | 42..=47 => {
+                    let action = match msg.wParam {
+                        6 => FileAction::Reveal,
+                        42 => {
+                            let Some(a) = shell::menu(h, list, msg.lParam) else {
+                                continue;
+                            };
+                            a
+                        }
+                        43 => FileAction::Open,
+                        44 => FileAction::Path,
+                        45 => FileAction::Copy,
+                        46 => FileAction::Delete,
+                        _ => FileAction::Properties,
+                    };
+                    if let Some(p) = selected(list) {
+                        match shell::perform(h, &p, action) {
+                            Ok("Deleted") => {
+                                latest.fetch_add(1, Ordering::Relaxed);
+                                generation += 1;
+                                pending = false;
+                                due = None;
+                                let idx = SendMessageW(list, LB_GETCURSEL, 0, 0) as usize;
+                                let n = HITS.with_borrow_mut(|v| {
+                                    v.remove(idx);
+                                    v.len()
+                                });
+                                SendMessageW(list, LB_SETCOUNT, n, 0);
+                                SendMessageW(list, LB_SETCURSEL, usize::MAX, 0);
+                                PostMessageW(h, ACTION, 40, 0);
+                                label(status, "Deleted · refreshing");
+                                poll = Instant::now();
+                            }
+                            Ok("") => (),
+                            Ok(note) => label(status, note),
+                            Err(e) => {
+                                MessageBoxW(
+                                    h,
+                                    wide(&e.to_string()).as_ptr(),
+                                    w!("File action"),
+                                    MB_ICONERROR,
+                                );
+                            }
                         }
                     } else {
-                        label(status, "Select a result first.");
+                        label(status, "Select an item first")
                     }
                 }
                 _ => (),
@@ -994,6 +1027,10 @@ unsafe fn run() -> anyhow::Result<()> {
             }
             continue;
         }
+        if msg.message == WM_SYSKEYDOWN && msg.hwnd == list && msg.wParam == VK_RETURN as usize {
+            PostMessageW(h, ACTION, 47, 0);
+            continue;
+        }
         if msg.message == WM_KEYDOWN
             && TAB.get() != 50
             && (msg.wParam == VK_ESCAPE as usize
@@ -1047,38 +1084,37 @@ unsafe fn run() -> anyhow::Result<()> {
                 VK_DOWN if msg.hwnd == edit => {
                     SetFocus(list);
                     SendMessageW(list, LB_SETCURSEL, 0, 0);
+                    PostMessageW(h, ACTION, 40, 0);
                     continue;
                 }
                 67 if msg.hwnd == list && GetKeyState(VK_CONTROL as i32) < 0 => {
-                    let idx = SendMessageW(list, LB_GETCURSEL, 0, 0);
-                    if let Some(p) =
-                        HITS.with_borrow(|v| v.get(idx as usize).map(|a| a.path.clone()))
-                    {
-                        let helper = CreateWindowExW(
-                            0,
-                            w!("EDIT"),
-                            wide(&p).as_ptr(),
-                            WS_CHILD | ES_AUTOHSCROLL as u32,
-                            0,
-                            0,
-                            1,
-                            1,
-                            h,
-                            nil(),
-                            instance,
-                            nil(),
-                        );
-                        if !helper.is_null() {
-                            SendMessageW(helper, EM_SETSEL, 0, -1);
-                            SendMessageW(helper, WM_COPY, 0, 0);
-                            DestroyWindow(helper);
-                            label(status, "Path copied");
-                        }
-                    }
+                    PostMessageW(
+                        h,
+                        ACTION,
+                        if GetKeyState(VK_SHIFT as i32) < 0 {
+                            45
+                        } else {
+                            44
+                        },
+                        0,
+                    );
+                    continue;
+                }
+                VK_DELETE if msg.hwnd == list => {
+                    PostMessageW(h, ACTION, 46, 0);
                     continue;
                 }
                 VK_RETURN if msg.hwnd == list => {
-                    PostMessageW(h, ACTION, 6, 0);
+                    PostMessageW(
+                        h,
+                        ACTION,
+                        if GetKeyState(VK_CONTROL as i32) < 0 {
+                            6
+                        } else {
+                            43
+                        },
+                        0,
+                    );
                     continue;
                 }
                 _ => (),
