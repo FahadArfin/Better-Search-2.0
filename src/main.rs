@@ -766,7 +766,7 @@ unsafe fn run() -> anyhow::Result<()> {
                         label(
                             preview_btn,
                             if inspecting {
-                                "Close   F3"
+                                "Hide   F3"
                             } else {
                                 "Preview   F3"
                             },
@@ -833,11 +833,22 @@ unsafe fn run() -> anyhow::Result<()> {
                 }
                 20..=28 => {
                     ACTIVE.set(msg.wParam);
-                    label(filters[0], &format!("{}   ▾", NAV[msg.wParam - 20].0));
+                    label(
+                        filters[0],
+                        &format!(
+                            "{}   ▾",
+                            if msg.wParam == 20 {
+                                "Type"
+                            } else {
+                                NAV[msg.wParam - 20].0
+                            }
+                        ),
+                    );
                     PostMessageW(h, ACTION, 1, 0);
                 }
                 32 => {
                     label(edit, "");
+                    PostMessageW(h, ACTION, 20, 0);
                     SetFocus(edit);
                 }
                 33 => {
@@ -1046,7 +1057,7 @@ unsafe fn run() -> anyhow::Result<()> {
             if due.is_some_and(|t| Instant::now() >= t) {
                 due = None;
                 KillTimer(h, 2);
-                if db.exists() || input(edit).starts_with("mft:") {
+                if db.exists() {
                     label(
                         status,
                         if duplicate.is_some() {
@@ -1059,8 +1070,6 @@ unsafe fn run() -> anyhow::Result<()> {
                         generation,
                         if let Some(p) = &duplicate {
                             format!("{}{}", char::from(1), p)
-                        } else if input(edit).starts_with("mft:") {
-                            input(edit)
                         } else {
                             format!(
                                 "{} {} {}",
@@ -1134,7 +1143,6 @@ unsafe fn run() -> anyhow::Result<()> {
                                     if n > 0
                                         && TAB.get() == 50
                                         && duplicate.is_none()
-                                        && !input(edit).starts_with("mft:")
                                         && !pending
                                         && offset == 0
                                         && mode == 0
@@ -1332,9 +1340,20 @@ unsafe fn run() -> anyhow::Result<()> {
                         PostMessageW(h, ACTION, 19, 0);
                         continue;
                     }
-                    PostMessageW(h, ACTION, 1, 0);
+                    PostMessageW(h, ACTION, 20, 0);
                     SetFocus(edit);
                     label(edit, "");
+                    continue;
+                }
+                VK_RETURN
+                    if msg.hwnd == edit
+                        && !pending
+                        && due.is_none()
+                        && !HITS.with_borrow(|v| v.is_empty()) =>
+                {
+                    SetFocus(list);
+                    SendMessageW(list, LB_SETCURSEL, 0, 0);
+                    PostMessageW(h, ACTION, 40, 0);
                     continue;
                 }
                 VK_DOWN if msg.hwnd == edit => {

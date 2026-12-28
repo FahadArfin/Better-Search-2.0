@@ -103,7 +103,15 @@ unsafe fn draw_face(
         wide(t).as_ptr(),
         -1,
         &mut r,
-        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        DT_SINGLELINE
+            | DT_VCENTER
+            | DT_END_ELLIPSIS
+            | DT_NOPREFIX
+            | if t.contains('\\') {
+                DT_PATH_ELLIPSIS
+            } else {
+                0
+            },
     );
     SelectObject(dc, old);
     DeleteObject(f);
@@ -320,7 +328,9 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
     }
 
     let side = matches!(id,50..=52|60..=86|2|13..=15|17|9|19);
-    let active = id == dashboard::TAB.get() || id == DRIVE.get() || (id == 16 && PREVIEW.get());
+    let active = id == dashboard::TAB.get()
+        || (id == DRIVE.get() && dashboard::TAB.get() != 52)
+        || (id == 16 && PREVIEW.get());
     let hot = pressed || d.itemState & (ODS_HOTLIGHT | ODS_FOCUS) != 0;
     let bg = if side || id == 31 || id == 32 {
         panel
