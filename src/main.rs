@@ -423,6 +423,12 @@ unsafe fn run() -> anyhow::Result<()> {
 
             match msg.wParam {
                 99 => {
+                    if syncing {
+                        closing = true;
+                        ShowWindow(h, SW_HIDE);
+                        latest.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     if let Some(flag) = &cancel {
                         flag.store(true, Ordering::Relaxed);
                         closing = true;
@@ -757,7 +763,7 @@ unsafe fn run() -> anyhow::Result<()> {
             continue;
         }
         if msg.message == WM_TIMER {
-            if !syncing && cancel.is_none() && db.exists() && Instant::now() >= poll {
+            if !closing && !syncing && cancel.is_none() && db.exists() && Instant::now() >= poll {
                 syncing = true;
                 let out = send.clone();
                 let path = db.clone();
@@ -830,6 +836,10 @@ unsafe fn run() -> anyhow::Result<()> {
                     Event::Preview(seq, data) if seq == preview_seq => label(pane, &data),
                     Event::Synced(result) => {
                         syncing = false;
+                        if closing {
+                            PostQuitMessage(0);
+                            continue;
+                        }
                         poll = Instant::now() + Duration::from_secs(5);
                         if cancel.is_none() {
                             match result {
@@ -962,6 +972,9 @@ unsafe fn run() -> anyhow::Result<()> {
                             }
                         }
                         SendMessageW(list, WM_SETREDRAW, 1, 0);
+                        if TAB.get() != 50 {
+                            ShowWindow(list, SW_HIDE);
+                        }
                         InvalidateRect(list, nil(), 1);
                         if inspecting {
                             PostMessageW(h, ACTION, 40, 0);
