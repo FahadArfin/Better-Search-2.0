@@ -32,7 +32,15 @@ figure{margin:0}
 #zoom{display:block;padding:6px;border-radius:16px;background:linear-gradient(145deg,#749cbd66,#172433 50%,#4b789755);border:1px solid #46617a;box-shadow:0 30px 80px #0005;cursor:zoom-in}
 #screen{display:block;width:100%;height:auto;border-radius:10px}
 figcaption{margin-top:18px}
-#memory,.start{width:min(760px,90%);margin:auto;padding:90px 0}
+#speed,#memory,.start{width:min(760px,90%);margin:auto;padding:90px 0}
+#memory{border-top:1px solid var(--rule)}
+#times{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;margin-bottom:16px}
+caption{text-align:left;color:var(--sub);font-size:14px;margin-bottom:12px}
+td,th{text-align:right;border-bottom:1px solid var(--rule);padding:8px 0 8px 6px}
+th{font-size:14px;color:var(--sub)}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+td:first-child{font-family:Consolas,monospace;overflow-wrap:anywhere}
+.faster{color:#65dfd0;font-weight:600}
 h2{font-size:clamp(37px,5vw,56px)}
 section:not(.hero) p{margin-left:0}
 .chart{background:#0d1724;border:1px solid var(--rule);padding:28px;border-radius:16px;margin-bottom:20px}
@@ -59,10 +67,16 @@ button{padding:10px 12px;font-size:14px;gap:5px}
 .start div{align-items:start}
 .chart{padding:15px}
 .line,strong{font-size:14px}
-#memory,.start{padding:55px 0}
+#speed,#memory,.start{padding:55px 0}
+#times{font-size:13px;table-layout:fixed}
+th{font-size:12px;overflow-wrap:anywhere}
+th:first-child{width:30%}
+th:last-child{width:17%}
+#times td,#times th{padding-left:2px}
 .links{gap:14px}
 }
 @media(max-width:380px){button svg,.brand small{display:none}button{padding:9px}}
+@media(max-width:360px){#speed .chart{padding:10px}#times th{font-size:11px}}
 @media(prefers-reduced-motion:reduce){.track b{transition:none}}
 @media(min-width:681px) and (max-height:850px){
 .hero{padding:28px 16px}

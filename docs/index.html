@@ -14,7 +14,7 @@
 <body>
 <header>
 <a class="brand" href="./"><img src="assets/better-search.ico" width="32" height="32" alt="">Better Search <small>2.0</small></a>
-<nav><a href="#tour">Tour</a><a href="#memory">Memory</a><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/GUIDE.md">Guide</a><a href="https://github.com/FahadArfin/Better-Search-2.0">GitHub ↗</a></nav>
+<nav><a href="#speed">Speed</a><a href="#memory">Memory</a><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/GUIDE.md">Guide</a><a href="https://github.com/FahadArfin/Better-Search-2.0">GitHub ↗</a></nav>
 </header>
 <main>
 <section class="hero">
@@ -24,7 +24,7 @@
 <p>Search millions of filenames with a local index that lives on disk. Preview files, map storage and inspect running apps in one Windows desktop.</p>
 <div class="actions">
 <a class="download" href="https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.17/better-search.exe"><svg viewBox="0 0 20 20" aria-hidden="true"><path fill="currentColor" stroke="none" d="M1 2.9 9 1.8V9H1zm9.4-1.3L19 .4V9h-8.6zM1 10.4h8v7.2l-8-1.1zm9.4 0H19V19l-8.6-1.2z"/></svg>Download for Windows</a>
-<a class="secondary" href="#memory">See benchmarks ↓</a>
+<a class="secondary" href="#speed">See benchmarks ↓</a>
 </div>
 <small>Portable · Unsigned preview · <a href="https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.17">CLI &amp; checksums ↗</a></small>
 </section>
@@ -38,6 +38,26 @@
 <a id="zoom" href="assets/search.png"><img id="screen" width="1204" height="791" src="assets/search.png" alt="Atlas search results and a first-page PDF preview"></a>
 <figcaption aria-live="polite">Filter by extension, size or date. Press F3 to preview the selected file.</figcaption>
 </figure>
+</section>
+<section id="speed">
+<div class="eyebrow">Field test &nbsp; / &nbsp; Windows 11</div>
+<h2>How fast is a search?</h2>
+<p>We ran the same 12 filename queries on C: and E: with Better Search 0.4.17 and Everything 1.4.1.1022. Each command returned up to 200 paths.</p>
+<div class="chart">
+<div class="switch" role="group" aria-label="Search order">
+<button data-order="name" aria-pressed="true">Name A–Z</button>
+<button data-order="default" aria-pressed="false">Default order</button>
+</div>
+<p class="fine" id="summary" aria-live="polite">See the raw timings below.</p>
+<table id="times">
+<caption>Median command time in milliseconds · Lower is faster</caption>
+<thead><tr><th>Query</th><th>Better Search</th><th>Everything</th><th>Rows</th></tr></thead>
+<tbody></tbody>
+</table>
+<small>Rows show returned paths, capped at 200. When counts differ, Better Search appears first. Default order can return different files. Name A–Z requests alphabetical order in both apps.</small>
+</div>
+<p class="fine">These warm command-line timings include process startup, result output and ES communication with Everything. Desktop typing and rendering are outside the test. The indexes held 7.43 and 7.58 million entries respectively.</p>
+<div class="links"><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/docs/benchmarks/search.md">Read the method ↗</a><a href="benchmarks/search.csv" download>Raw CSV ↓</a><a href="#memory">Compare RAM ↓</a></div>
 </section>
 <section id="memory">
 <div class="eyebrow">Field test &nbsp; / &nbsp; Windows 11</div>

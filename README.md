@@ -16,6 +16,21 @@ Portable, unsigned preview **v0.4.17**
 
 Search by filename, narrow results by size or date, and press **F3** to check a document, image or video before opening it. Better Search reads results in batches of 200 and keeps up to three batches in the list. The full index lives in a local SQLite database.
 
+## Search speed compared with Everything
+
+We timed **480 commands** on one Windows 11 PC. Both apps searched C: and E: for the same 12 filename fragments, returning up to 200 paths per command. Each cell shows **median / p95** elapsed time over 120 warm runs. Lower is faster.
+
+| Order | Better Search 0.4.17 | Everything 1.4.1.1022 via ES |
+| --- | ---: | ---: |
+| Name A–Z | **13.51 / 131.62 ms** | 451.22 / 609.79 ms |
+| Each app’s default | **9.86 / 13.80 ms** | 455.86 / 591.37 ms |
+
+With name sorting, Better Search had the lower median for 11 of 12 queries. Everything won on `config` at **70.52 ms** versus **123.76 ms**. These are end-to-end CLI timings including process startup, output and communication with the running Everything app. They do not measure desktop typing latency or isolate either search engine.
+
+The indexes differed in coverage and freshness (7.43M vs 7.58M entries). Everything returned one more path each for `explorer.exe` and `notepad.exe`. Default order can also select different first pages.
+
+[Interactive results](https://fahadarfin.github.io/Better-Search-2.0/#speed) · [All queries and methodology](docs/benchmarks/search.md) · [Raw timings](docs/benchmarks/search.csv) · [Reproduce the test](docs/benchmarks/search.py)
+
 ## Memory compared with Everything
 
 On one Windows 11 PC, Better Search had **7.43 million indexed entries** and a **41.5 MiB median working set**. We sampled both running desktops and the Everything service once per second for 60 readings.
