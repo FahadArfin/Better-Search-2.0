@@ -327,7 +327,7 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
         return;
     }
 
-    let side = matches!(id,50..=52|60..=86|2|13..=15|17|9|19);
+    let side = matches!(id,50..=52|54|60..=86|2|13..=15|17|9|19);
     let active = id == dashboard::TAB.get()
         || (id == DRIVE.get() && dashboard::TAB.get() != 52)
         || (id == 16 && PREVIEW.get());
@@ -351,6 +351,7 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
     let title = input(d.hwndItem);
     if side {
         let glyph = match id {
+            54 => "\u{e118}",
             50 => "\u{e721}",
             51 => "\u{eda2}",
             52 => "\u{e9d9}",

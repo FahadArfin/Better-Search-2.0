@@ -9,6 +9,7 @@ mod icons;
 mod monitor;
 use dashboard::{STATE, TAB};
 mod ui;
+mod update;
 use actions::{popup, selected};
 use std::sync::atomic::AtomicUsize;
 use std::{
@@ -152,6 +153,8 @@ fn main() {
 }
 
 enum Event {
+    Downloading,
+    Update(anyhow::Result<Option<update::Package>>),
     Storage(usize, Result<storage::Folder, String>),
     System(usize, monitor::Sample),
     Progress(Stats),
@@ -282,6 +285,7 @@ unsafe fn run() -> anyhow::Result<()> {
         button(52, "System"),
     ];
     let watch = Arc::new(AtomicUsize::new(0));
+    let updater = button(54, concat!("Update  ·  ", env!("CARGO_PKG_VERSION")));
     let scan = button(2, "Index drives");
     let prev = button(3, "Previous");
     let next = button(4, "Next");
@@ -463,6 +467,8 @@ unsafe fn run() -> anyhow::Result<()> {
     });
     let mut cancel = None::<Arc<AtomicBool>>;
     let mut closing = false;
+    let mut updating = false;
+    let mut ready = None::<update::Package>;
     let mut generation = 0;
     let mut offset: usize = 0;
     let mut due = Some(Instant::now());
@@ -474,6 +480,30 @@ unsafe fn run() -> anyhow::Result<()> {
     ui::LIST.set(list);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, nil(), 0, 0) > 0 {
+        if ready.is_some() && !syncing && !closing && cancel.is_none() {
+            let package = ready.take().unwrap();
+            if ui::HOT.get() {
+                UnregisterHotKey(h, 1);
+            }
+            match package.restart() {
+                Ok(()) => break,
+                Err(err) => {
+                    ui::HOT.set(
+                        RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32)
+                            != 0,
+                    );
+                    updating = false;
+                    EnableWindow(updater, 1);
+                    label(updater, "Retry update");
+                    MessageBoxW(
+                        h,
+                        wide(&format!("{err:#}")).as_ptr(),
+                        w!("Update could not start"),
+                        MB_ICONERROR,
+                    );
+                }
+            }
+        }
         if msg.message == ACTION {
             if (50..=52).contains(&msg.wParam) {
                 let id = msg.wParam;
@@ -542,6 +572,27 @@ unsafe fn run() -> anyhow::Result<()> {
             }
 
             match msg.wParam {
+                54 if !updating && !closing => {
+                    if cancel.is_some() {
+                        MessageBoxW(
+                            h,
+                            w!("Finish indexing before updating."),
+                            w!("Better Search"),
+                            MB_OK,
+                        );
+                        continue;
+                    }
+                    updating = true;
+                    EnableWindow(updater, 0);
+                    label(updater, "Checking…");
+                    let out = send.clone();
+                    thread::spawn(move || {
+                        let result = update::fetch(update::CURRENT, || {
+                            let _ = out.send(Event::Downloading);
+                        });
+                        let _ = out.send(Event::Update(result));
+                    });
+                }
                 99 => {
                     if syncing {
                         closing = true;
@@ -575,6 +626,8 @@ unsafe fn run() -> anyhow::Result<()> {
                         MoveWindow(*n, 10, 191 + i as i32 * 36, l - 21, 35, 1);
                         ShowWindow(*n, if l > 0 { SW_SHOW } else { SW_HIDE });
                     }
+                    MoveWindow(updater, 10, y - 73, 166, 32, 1);
+                    ShowWindow(updater, if l > 0 { SW_SHOW } else { SW_HIDE });
                     let search = TAB.get() == 50;
                     for ctl in [
                         edit,
@@ -630,18 +683,18 @@ unsafe fn run() -> anyhow::Result<()> {
                         (reveal, x - 330, y - 72, 136, 34),
                         (prev, x - 189, y - 72, 98, 34),
                         (next, x - 86, y - 72, 70, 34),
-                        (saved, 10, 415, 166, 34),
-                        (fav, 10, 450, 166, 34),
-                        (dup, 10, 485, 166, 34),
-                        (scan, 10, y - 151, 166, 34),
-                        (help, 10, y - 115, 166, 34),
-                        (tools, 10, y - 43, 166, 34),
+                        (saved, 10, 412, 166, 32),
+                        (fav, 10, 445, 166, 32),
+                        (dup, 10, 478, 166, 32),
+                        (scan, 10, y - 172, 166, 32),
+                        (help, 10, y - 139, 166, 32),
+                        (tools, 10, y - 40, 166, 32),
                         (
                             float,
                             if l > 0 { 10 } else { x - 440 },
-                            if l > 0 { y - 79 } else { y - 72 },
+                            if l > 0 { y - 106 } else { y - 72 },
                             if l > 0 { 166 } else { 104 },
-                            34,
+                            32,
                         ),
                     ] {
                         MoveWindow(ctrl, a, b, w.max(1), ht.max(1), 1);
@@ -1048,6 +1101,13 @@ unsafe fn run() -> anyhow::Result<()> {
             }
             continue;
         }
+        if msg.message == WM_TIMER && msg.wParam == 4 {
+            KillTimer(h, 4);
+            if !updating {
+                label(updater, concat!("Update  ·  ", env!("CARGO_PKG_VERSION")));
+            }
+            continue;
+        }
         if msg.message == WM_TIMER && msg.wParam == 3 {
             let running = STATE.with_borrow_mut(|b| {
                 if b.motion.is_some_and(|t| t.elapsed().as_millis() < 190) {
@@ -1070,6 +1130,7 @@ unsafe fn run() -> anyhow::Result<()> {
                 InvalidateRect(h, nil(), 0);
             }
             if !closing
+                && ready.is_none()
                 && !syncing
                 && cancel.is_none()
                 && db.exists()
@@ -1122,6 +1183,40 @@ unsafe fn run() -> anyhow::Result<()> {
             }
             for event in rx.try_iter() {
                 match event {
+                    Event::Downloading if !closing => label(updater, "Downloading…"),
+                    Event::Update(result) if !closing => match result {
+                        Ok(Some(package)) => {
+                            label(
+                                updater,
+                                if syncing || cancel.is_some() {
+                                    "Waiting…"
+                                } else {
+                                    "Restarting…"
+                                },
+                            );
+                            ready = Some(package);
+                            PostMessageW(h, WM_TIMER, 1, 0);
+                        }
+                        other => {
+                            updating = false;
+                            EnableWindow(updater, 1);
+                            if let Err(err) = other {
+                                label(updater, "Retry update");
+                                MessageBoxW(
+                                    h,
+                                    wide(&format!(
+                                        "Update failed. Your app has not changed.\n\n{err:#}"
+                                    ))
+                                    .as_ptr(),
+                                    w!("Better Search"),
+                                    MB_ICONERROR,
+                                );
+                            } else {
+                                label(updater, "Up to date");
+                                SetTimer(h, 4, 3500, None);
+                            }
+                        }
+                    },
                     Event::System(ticket, data)
                         if ticket == watch.load(Ordering::Relaxed) && TAB.get() == 52 =>
                     {
