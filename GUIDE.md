@@ -16,6 +16,16 @@ After startup, **Refresh** first checks whether the existing index can catch up 
 - Checks with no indexed changes usually keep progress in RAM. Real edits and occasional progress checkpoints save the journal position to limit replay. A restart can safely replay uncommitted progress while Windows retains those records. The app never starts a full rebuild automatically.
 - One desktop per profile can run starting with v0.4.18. Close older builds when switching. System sampling pauses while minimized.
 
+### Measure a day locally
+
+With the desktop running, use PowerShell from the source checkout. The optional sampler takes one reading per minute for 24 hours and exits early if the selected process closes. It prints cumulative counters since that process started. Subtract the first row from the last to measure the observed interval. A final state of `closed` means the session ended early. The CSV contains time, byte and operation counters, memory and state. It contains no paths or queries.
+
+```powershell
+cargo build --release --locked --example io_watch
+$desktop = Get-Process -Name better-search
+& "$((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).target_directory)\release\examples\io_watch.exe" $desktop.Id 86400 > day.csv
+```
+
 ### Controlled write test
 
 On Windows 11, we started v0.4.17 and a local release build of v0.4.18 with independent temporary profiles. Each indexed 500 empty files on NTFS. After startup both indexed a new one-byte file. We then measured each desktop with Windows process I/O counters over two consecutive intervals of about 64 seconds each.
