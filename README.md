@@ -2,7 +2,7 @@
 
 A native Windows file finder written in Rust. Search a disk-backed index, monitor NTFS changes and inspect results without keeping millions of names in the application heap.
 
-[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.14/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.14)
+[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.15/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.15)
 
 ![Graphite desktop with a sample directory](preview.png)
 
@@ -66,7 +66,7 @@ Regular filters are separated by spaces. Other options include max:500kb and sor
 
 List shows recursive file, folder and item counts for new indexes. Older indexes show direct counts in the columns marked "here" until the next full rebuild. The tree loads visible rows in 64-entry blocks. While branches are expanded or the tree is scrolled, automatic navigation resets are deferred. Use the Storage refresh icon to reload the latest indexed totals and collapse the tree. Open Settings in the sidebar to choose On disk (estimated allocation) or Logical (file length). The choice is saved for future sessions. Totals are per indexed path. Hard links, hidden files, exclusions and filesystem overhead can cause differences from the drive usage bars.
 
-**System** samples every two seconds while active. Each chart shows up to one minute of history on a 0–100% scale. Click a chart or column to rank processes by CPU, RAM, GPU or VRAM. Press Ctrl+F to filter by name or PID. Scroll with the wheel, scrollbar or Page Up and Page Down. Click a row to highlight it. Protected processes stay listed with dashes for unavailable readings. RAM shows the working set. GPU shows the busiest reported engine. VRAM shows dedicated memory across adapters. Shared allocations can appear in multiple processes, so summing rows can exceed the system total. Gradients reflect load, with warmer colors for higher usage. Visible rows load small icons from local executables when available.
+**System** samples every two seconds while active. Each chart shows up to one minute of history on a 0–100% scale. Related processes appear under one expandable app row. The number in parentheses counts the processes in that group. Click the row to see individual executable names and PIDs. Click a chart or column to rank apps and their members by CPU, RAM, GPU or VRAM. Press Ctrl+F to filter by app or executable name. A numeric filter finds individual PIDs. Grouping uses the executable path and parent relationships for bundled helpers and WebView processes. It is an estimate. Unreadable processes stay separate. Totals sum available CPU, working sets and dedicated memory. GPU is the busiest engine after combining member usage on each engine. Scroll with the wheel, scrollbar or Page Up and Page Down. Click a row to highlight it. Protected processes stay listed with dashes for unavailable readings. RAM shows the working set. GPU shows the busiest reported engine. VRAM shows dedicated memory across adapters. Shared allocations can appear in multiple processes, so summing rows can exceed the system total. Gradients reflect load, with warmer colors for higher usage. Visible rows load small icons from local executables when available.
 
 ## One live NTFS index
 

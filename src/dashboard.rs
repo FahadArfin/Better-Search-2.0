@@ -22,6 +22,7 @@ enum Jump {
     More(bool),
     Sort(usize),
     Inspect(u32, u64),
+    Group(u32, u64),
     Refresh,
     Chart(View),
     Layout(Panes),
@@ -40,6 +41,30 @@ enum Panes {
     Split,
     List,
 }
+#[derive(Clone, Copy)]
+enum ProcessRow {
+    Group(usize),
+    Single(usize),
+    Member(usize),
+}
+impl ProcessRow {
+    fn process(self, s: &monitor::Sample) -> &monitor::Process {
+        match self {
+            Self::Group(i) => &s.groups[i].total,
+            Self::Single(i) | Self::Member(i) => &s.processes[i],
+        }
+    }
+}
+fn rank(a: &monitor::Process, b: &monitor::Process, metric: usize) -> std::cmp::Ordering {
+    match metric {
+        1 => b.cpu.unwrap_or(-1.).total_cmp(&a.cpu.unwrap_or(-1.)),
+        3 => b.gpu.unwrap_or(-1.).total_cmp(&a.gpu.unwrap_or(-1.)),
+        4 => b.vram.cmp(&a.vram),
+        _ => b.bytes.cmp(&a.bytes),
+    }
+    .then_with(|| a.pid.cmp(&b.pid))
+}
+
 const UNROLL: f32 = 0.78;
 #[derive(Default)]
 pub struct Board {
@@ -51,6 +76,9 @@ pub struct Board {
     samples: Vec<(Instant, [Option<f64>; 4])>,
     filter: String,
     matches: usize,
+    rows: Vec<ProcessRow>,
+    expanded: std::collections::HashSet<(u32, u64)>,
+    process_count: usize,
     first: usize,
     wheel: i32,
     pub epoch: usize,
@@ -84,6 +112,9 @@ impl Board {
         {
             self.system = monitor::Sample::default();
             self.matches = 0;
+            self.rows.clear();
+            self.process_count = 0;
+            self.expanded.clear();
             self.first = 0;
             self.last_system = None;
         }
@@ -255,27 +286,62 @@ impl Board {
         self.sort();
     }
     fn sort(&mut self) {
-        let rows = &mut self.system.processes;
-        let mut n = 0;
-        for i in 0..rows.len() {
-            if self.filter.is_empty()
-                || rows[i].name.to_lowercase().contains(&self.filter)
-                || rows[i].pid.to_string().contains(&self.filter)
-            {
-                rows.swap(i, n);
-                n += 1;
+        let s = &mut self.system;
+        let mut grouped = vec![false; s.processes.len()];
+        let mut top = Vec::new();
+        let mut count = 0;
+        let pid_search = !self.filter.is_empty() && self.filter.bytes().all(|c| c.is_ascii_digit());
+        let matches = |p: &monitor::Process| {
+            if pid_search {
+                p.pid.to_string().contains(&self.filter)
+            } else {
+                self.filter.is_empty() || p.name.to_lowercase().contains(&self.filter)
+            }
+        };
+        self.expanded.retain(|key| {
+            s.groups
+                .iter()
+                .any(|g| (g.total.pid, g.total.created) == *key)
+        });
+        if !pid_search {
+            for (i, g) in s.groups.iter_mut().enumerate() {
+                for &j in &g.members {
+                    grouped[j] = true;
+                }
+                if !matches(&g.total) && !g.members.iter().any(|&j| matches(&s.processes[j])) {
+                    continue;
+                }
+                count += g.members.len();
+                top.push(ProcessRow::Group(i));
+                if self.expanded.contains(&(g.total.pid, g.total.created)) {
+                    g.members
+                        .sort_by(|&a, &b| rank(&s.processes[a], &s.processes[b], self.metric));
+                }
             }
         }
-        self.matches = n;
-        rows[..n].sort_by(|a, b| {
-            match self.metric {
-                1 => b.cpu.unwrap_or(-1.).total_cmp(&a.cpu.unwrap_or(-1.)),
-                3 => b.gpu.unwrap_or(-1.).total_cmp(&a.gpu.unwrap_or(-1.)),
-                4 => b.vram.cmp(&a.vram),
-                _ => b.bytes.cmp(&a.bytes),
+        for (i, p) in s.processes.iter().enumerate() {
+            if !grouped[i] && matches(p) {
+                count += 1;
+                top.push(ProcessRow::Single(i));
             }
-            .then_with(|| a.pid.cmp(&b.pid))
-        });
+        }
+        top.sort_by(|a, b| rank(a.process(s), b.process(s), self.metric));
+        self.rows.clear();
+        for row in top {
+            self.rows.push(row);
+            if let ProcessRow::Group(i) = row {
+                let group = &s.groups[i];
+                if self
+                    .expanded
+                    .contains(&(group.total.pid, group.total.created))
+                {
+                    self.rows
+                        .extend(group.members.iter().copied().map(ProcessRow::Member));
+                }
+            }
+        }
+        self.matches = self.rows.len();
+        self.process_count = count;
     }
     pub fn filter(&mut self, value: String) {
         self.filter = value.trim().to_lowercase();
@@ -412,6 +478,15 @@ impl Board {
                     self.trail.push((None, 0));
                 }
                 self.trail.push((Some(n.id), 0));
+            }
+            Jump::Group(pid, created) => {
+                let key = (pid, created);
+                if !self.expanded.remove(&key) {
+                    self.expanded.insert(key);
+                }
+                self.sort();
+                self.targets.clear();
+                return None;
             }
             Jump::Inspect(pid, start) => {
                 let key = Some((pid, start));
@@ -1138,7 +1213,7 @@ unsafe fn system(dc: HDC, x: i32, y: i32, b: &mut Board) {
     text(
         dc,
         rect(46, 303, 250, 32),
-        &format!("Processes   {}", b.matches),
+        &format!("Processes   {}", b.process_count),
         ink,
         18,
         true,
@@ -1164,8 +1239,8 @@ unsafe fn system(dc: HDC, x: i32, y: i32, b: &mut Board) {
     }
     let cap = capacity(y - 48);
     let start = b.first.min(b.matches.saturating_sub(cap));
-    let rows = &s.processes[start..(start + cap).min(b.matches)];
-    b.icons.retain(rows);
+    let rows = &b.rows[start..(start + cap).min(b.matches)];
+    b.icons.retain(rows.iter().map(|r| r.process(s)));
     if rows.is_empty() {
         text(
             dc,
@@ -1180,27 +1255,62 @@ unsafe fn system(dc: HDC, x: i32, y: i32, b: &mut Board) {
             false,
         );
     }
-    for (i, p) in rows.iter().enumerate() {
+    for (i, &entry) in rows.iter().enumerate() {
+        let p = entry.process(s);
         let top = 378 + i as i32 * 32;
         let row = rect(37, top, x - 92, 31);
-        let cmd = Jump::Inspect(p.pid, p.created);
+        let group = matches!(entry, ProcessRow::Group(_));
+        let cmd = if group {
+            Jump::Group(p.pid, p.created)
+        } else {
+            Jump::Inspect(p.pid, p.created)
+        };
         b.targets.push((row, cmd));
-        let bg = if b.hover == Some(cmd) || b.focus == Some((p.pid, p.created)) {
+        let bg = if b.hover == Some(cmd) || (!group && b.focus == Some((p.pid, p.created))) {
             fill(dc, row, selected, 3);
             selected
         } else {
             card
         };
-        b.icons.draw(dc, 46, top + 7, p);
-        text(dc, rect(72, top, left - 158, 31), &p.name, ink, 15, false);
-        text(
-            dc,
-            rect(left - 77, top, 74, 31),
-            &p.pid.to_string(),
-            muted,
-            14,
-            false,
-        );
+        let child = matches!(entry, ProcessRow::Member(_));
+        let icon_x = if child { 89 } else { 65 };
+        let name_x = icon_x + 25;
+        if let ProcessRow::Group(index) = entry {
+            let open = b.expanded.contains(&(p.pid, p.created));
+            ui::icon(
+                dc,
+                rect(42, top, 21, 31),
+                if open { "\u{e70d}" } else { "\u{e76c}" },
+                accent,
+            );
+            let count = format!("({})", s.groups[index].members.len());
+            let edge = left - 84;
+            let width = (edge - name_x - 44).max(28);
+            text(dc, rect(name_x, top, width, 31), &p.name, ink, 15, true);
+            text(dc, rect(edge - 42, top, 44, 31), &count, accent, 14, true);
+        } else {
+            if child {
+                fill(dc, rect(73, top, 1, 32), line, 0);
+                fill(dc, rect(73, top + 15, 10, 1), line, 0);
+            }
+            text(
+                dc,
+                rect(name_x, top, left - name_x - 84, 31),
+                &p.name,
+                if child { muted } else { ink },
+                15,
+                false,
+            );
+            text(
+                dc,
+                rect(left - 77, top, 74, 31),
+                &p.pid.to_string(),
+                muted,
+                14,
+                false,
+            );
+        }
+        b.icons.draw(dc, icon_x, top + 7, p);
         let readings = [
             p.cpu,
             share(p.bytes, Some(s.memory)),
@@ -1284,6 +1394,53 @@ mod tests {
         assert_eq!(out[1].0.left, 140);
     }
     #[test]
+    fn app_totals_rank_and_expand_without_counting_members_twice() {
+        let sample = |created| {
+            let process = |pid, name: &str, bytes| monitor::Process {
+                pid,
+                created,
+                bytes: Some(bytes),
+                name: name.into(),
+                cpu: None,
+                gpu: None,
+                vram: None,
+            };
+            monitor::Sample {
+                processes: vec![
+                    process(10, "browser.exe", 40),
+                    process(25, "helper.exe", 70),
+                    process(31, "other.exe", 90),
+                ],
+                groups: vec![monitor::Group {
+                    total: process(10, "Browser", 110),
+                    members: vec![0, 1],
+                }],
+                ..Default::default()
+            }
+        };
+        let mut b = Board::default();
+        b.update(sample(1));
+        assert_eq!((b.matches, b.process_count), (2, 3));
+        assert!(matches!(b.rows[0], ProcessRow::Group(0)));
+        b.targets.push((rect(0, 0, 10, 10), Jump::Group(10, 1)));
+        b.hit(
+            std::path::Path::new("."),
+            &mpsc::channel().0,
+            POINT { x: 2, y: 2 },
+        );
+        b.update(sample(1));
+        assert_eq!((b.matches, b.process_count), (4, 3));
+        assert!(matches!(b.rows[1], ProcessRow::Member(1)));
+        b.filter("helper".into());
+        assert_eq!((b.matches, b.process_count), (3, 2));
+        b.filter("25".into());
+        assert_eq!(b.matches, 1);
+        assert_eq!(b.rows[0].process(&b.system).pid, 25);
+        b.filter(String::new());
+        b.update(sample(2));
+        assert_eq!(b.matches, 2);
+    }
+    #[test]
     fn process_ranking_tracks_identity() {
         let mut b = Board::default();
         for (pid, bytes, cpu, gpu) in [(1, 20, 3., 1.), (2, 10, 10., 0.), (3, 2, 1., 70.)] {
@@ -1300,11 +1457,11 @@ mod tests {
         for (metric, pid) in [(1, 2), (2, 1), (3, 3), (4, 3)] {
             b.metric = metric;
             b.sort();
-            assert_eq!(b.system.processes[0].pid, pid);
+            assert_eq!(b.rows[0].process(&b.system).pid, pid);
         }
         b.filter("2".into());
         assert_eq!(b.matches, 1);
-        assert_eq!(b.system.processes[0].pid, 2);
+        assert_eq!(b.rows[0].process(&b.system).pid, 2);
         b.filter(String::new());
         b.wheel(-120, 1);
         assert_eq!(b.first, 2);

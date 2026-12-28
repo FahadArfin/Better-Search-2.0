@@ -81,9 +81,9 @@ impl Icons {
         }
         changed
     }
-    pub fn retain(&mut self, visible: &[monitor::Process]) {
+    pub fn retain<'a>(&mut self, visible: impl Iterator<Item = &'a monitor::Process> + Clone) {
         self.entries
-            .retain(|key, _| visible.iter().any(|p| (p.pid, p.created) == *key));
+            .retain(|key, _| visible.clone().any(|p| (p.pid, p.created) == *key));
     }
     pub unsafe fn draw(&mut self, dc: HDC, x: i32, y: i32, p: &monitor::Process) {
         let key = (p.pid, p.created);
