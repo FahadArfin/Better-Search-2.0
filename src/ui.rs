@@ -50,7 +50,7 @@ pub unsafe fn tick_tab_fade(h: HWND, tabs: &[HWND]) {
         InvalidateRect(tab, nil(), 0);
     }
 }
-fn mix(a: u32, b: u32, t: f32) -> u32 {
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     let channel = |shift: u32| {
         let x = ((a >> shift) & 255) as f32;
         let y = ((b >> shift) & 255) as f32;

@@ -11,7 +11,7 @@ pub struct Sample {
     pub available: u64,
     pub gpu: Option<f64>,
     pub dedicated: Option<u64>,
-    pub adapter: String,
+    pub capacity: Option<u64>,
     pub processes: Vec<Process>,
     pub all: usize,
 }
@@ -20,7 +20,8 @@ pub struct Process {
     pub created: u64,
     pub gpu: Option<f64>,
     pub name: String,
-    pub bytes: u64,
+    pub bytes: Option<u64>,
+    pub vram: Option<u64>,
     pub cpu: Option<f64>,
 }
 fn ticks(f: FILETIME) -> u64 {
@@ -37,7 +38,8 @@ pub struct Monitor {
     vram: PDH_HCOUNTER,
     previous: Option<(u64, u64)>,
     times: HashMap<(u32, u64), u64>,
-    adapter: String,
+    adapters: HashMap<String, u64>,
+    process_memory: PDH_HCOUNTER,
 }
 impl Drop for Monitor {
     fn drop(&mut self) {
@@ -85,6 +87,44 @@ unsafe fn counters(counter: PDH_HCOUNTER, mut report: impl FnMut(String, f64)) {
         }
     }
 }
+fn adapters() -> HashMap<String, u64> {
+    use windows::Win32::Graphics::Dxgi::*;
+    let mut map = HashMap::new();
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return map;
+        };
+        let mut i = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            if let Ok(desc) = adapter.GetDesc1()
+                && desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+            {
+                let id = format!(
+                    "luid_0x{:08x}_0x{:08x}",
+                    desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart
+                );
+                map.insert(id, desc.DedicatedVideoMemory as u64);
+            }
+        }
+    }
+    map
+}
+// A display driver can expose extra DXGI adapters for a single card.
+// Match only adapters that supplied a dedicated-memory counter this sample.
+fn reported_capacity(adapters: &HashMap<String, u64>, names: &[String]) -> Option<u64> {
+    let total = adapters
+        .iter()
+        .filter(|(key, _)| {
+            names.iter().any(|name| {
+                name.split_once("_phys_")
+                    .is_some_and(|(id, _)| id.eq_ignore_ascii_case(key))
+            })
+        })
+        .map(|(_, v)| *v)
+        .sum::<u64>();
+    (total != 0).then_some(total)
+}
 impl Monitor {
     pub fn new() -> Self {
         unsafe {
@@ -102,30 +142,20 @@ impl Monitor {
                     0,
                     &mut m.vram,
                 );
+                PdhAddEnglishCounterW(
+                    m.query,
+                    w!("\\GPU Process Memory(*)\\Dedicated Usage"),
+                    0,
+                    &mut m.process_memory,
+                );
             }
-            for i in 0..16 {
-                let mut device = DISPLAY_DEVICEW {
-                    cb: size_of::<DISPLAY_DEVICEW>() as u32,
-                    ..Default::default()
-                };
-                if EnumDisplayDevicesW(std::ptr::null(), i, &mut device, 0) == 0 {
-                    break;
-                }
-                let name = utf(&device.DeviceString);
-                if !name.to_lowercase().contains("virtual") && device.StateFlags & 1 != 0 {
-                    m.adapter = name;
-                    break;
-                }
-            }
+            m.adapters = adapters();
             m
         }
     }
     pub fn sample(&mut self) -> Sample {
         unsafe {
-            let mut s = Sample {
-                adapter: self.adapter.clone(),
-                ..Default::default()
-            };
+            let mut s = Sample::default();
             let mut mem = MEMORYSTATUSEX {
                 dwLength: size_of::<MEMORYSTATUSEX>() as u32,
                 ..Default::default()
@@ -153,6 +183,7 @@ impl Monitor {
                     }
                 }
             }
+            let mut process_memory = HashMap::<u32, u64>::new();
             let mut process_gpu = HashMap::<u32, f64>::new();
             if !self.query.is_null() && PdhCollectQueryData(self.query) == 0 {
                 let mut engines = HashMap::<String, f64>::new();
@@ -172,7 +203,21 @@ impl Monitor {
                     .into_values()
                     .reduce(f64::max)
                     .map(|x| x.clamp(0., 100.));
-                counters(self.vram, |_, v| *s.dedicated.get_or_insert(0) += v as u64);
+                counters(self.process_memory, |name, v| {
+                    if let Some(pid) = name
+                        .strip_prefix("pid_")
+                        .and_then(|s| s.split_once("_luid_"))
+                        .and_then(|(pid, _)| pid.parse::<u32>().ok())
+                    {
+                        *process_memory.entry(pid).or_default() += v as u64;
+                    }
+                });
+                let mut names = Vec::new();
+                counters(self.vram, |name, v| {
+                    names.push(name);
+                    *s.dedicated.get_or_insert(0) += v as u64;
+                });
+                s.capacity = reported_capacity(&self.adapters, &names);
             }
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap == INVALID_HANDLE_VALUE {
@@ -187,6 +232,15 @@ impl Monitor {
             while ok != 0 {
                 let pid = entry.th32ProcessID;
                 s.all += 1;
+                let mut row = Process {
+                    pid,
+                    created: 0,
+                    name: utf(&entry.szExeFile),
+                    bytes: None,
+                    cpu: None,
+                    gpu: process_gpu.get(&pid).copied(),
+                    vram: process_memory.get(&pid).copied(),
+                };
                 let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                 if !process.is_null() {
                     let mut pm = PROCESS_MEMORY_COUNTERS::default();
@@ -202,38 +256,26 @@ impl Monitor {
                         size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
                     ) != 0
                     {
-                        let mut cpu = None;
-                        if GetProcessTimes(
-                            process,
-                            &mut creation,
-                            &mut exit,
-                            &mut kernel,
-                            &mut user,
-                        ) != 0
-                        {
-                            let id = (pid, ticks(creation));
-                            let t = ticks(kernel) + ticks(user);
-                            if let Some(prev) = self.times.get(&id)
-                                && duration > 0
-                            {
-                                cpu = Some(
-                                    (100. * t.saturating_sub(*prev) as f64 / duration as f64)
-                                        .min(100.),
-                                );
-                            }
-                            next.insert(id, t);
-                        }
-                        s.processes.push(Process {
-                            pid,
-                            created: ticks(creation),
-                            gpu: process_gpu.get(&pid).copied(),
-                            name: utf(&entry.szExeFile),
-                            bytes: pm.WorkingSetSize as u64,
-                            cpu,
-                        });
+                        row.bytes = Some(pm.WorkingSetSize as u64);
                     }
+                    if GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user)
+                        != 0
+                    {
+                        let id = (pid, ticks(creation));
+                        let t = ticks(kernel) + ticks(user);
+                        if let Some(prev) = self.times.get(&id)
+                            && duration > 0
+                        {
+                            row.cpu = Some(
+                                (100. * t.saturating_sub(*prev) as f64 / duration as f64).min(100.),
+                            );
+                        }
+                        next.insert(id, t);
+                    }
+                    row.created = ticks(creation);
                     CloseHandle(process);
                 }
+                s.processes.push(row);
                 ok = Process32NextW(snap, &mut entry);
             }
             CloseHandle(snap);
@@ -247,6 +289,15 @@ impl Monitor {
 mod tests {
     use super::*;
     #[test]
+    fn match_capacity_once_per_reporting_adapter() {
+        let adapters = HashMap::from([("luid_a".into(), 16), ("luid_b".into(), 16)]);
+        let mut counters = vec!["luid_A_phys_0".into(), "luid_a_phys_1".into()];
+        assert_eq!(reported_capacity(&adapters, &counters), Some(16));
+        counters.push("luid_b_phys_0".into());
+        assert_eq!(reported_capacity(&adapters, &counters), Some(32));
+        assert_eq!(reported_capacity(&adapters, &[]), None);
+    }
+    #[test]
     fn native_sample() {
         let mut m = Monitor::new();
         let _ = m.sample();
@@ -258,8 +309,14 @@ mod tests {
                 && s.cpu.is_some()
                 && s.processes.iter().any(|p| p.pid == std::process::id())
         );
+        assert_eq!(s.processes.len(), s.all);
         println!(
-            "{} readable of {} | cpu {:?} | gpu {:?} | dedicated {:?}",
+            "capacity {:?}, processes reporting VRAM {}",
+            s.capacity,
+            s.processes.iter().filter(|p| p.vram.is_some()).count()
+        );
+        println!(
+            "{} listed of {} | cpu {:?} | gpu {:?} | dedicated {:?}",
             s.processes.len(),
             s.all,
             s.cpu,

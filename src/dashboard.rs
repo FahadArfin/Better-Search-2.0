@@ -28,7 +28,11 @@ pub struct Board {
     pub folder: Folder,
     pub error: String,
     pub system: monitor::Sample,
-    pub samples: Vec<[f64; 3]>,
+    samples: Vec<(Instant, [Option<f64>; 4])>,
+    filter: String,
+    matches: usize,
+    first: usize,
+    wheel: i32,
     pub epoch: usize,
     pub motion: Option<Instant>,
     pub loading: bool,
@@ -56,6 +60,8 @@ impl Board {
                 .is_some_and(|v| v.elapsed() >= Duration::from_secs(3))
         {
             self.system = monitor::Sample::default();
+            self.matches = 0;
+            self.first = 0;
             self.last_system = None;
         }
         if TAB.get() != 51
@@ -125,24 +131,77 @@ impl Board {
     }
     pub fn update(&mut self, s: monitor::Sample) {
         let ram = 100. * s.memory.saturating_sub(s.available) as f64 / s.memory.max(1) as f64;
+        let now = Instant::now();
         self.samples
-            .push([s.cpu.unwrap_or_default(), ram, s.gpu.unwrap_or_default()]);
-        if self.samples.len() > 60 {
-            self.samples.remove(0);
-        }
+            .retain(|(t, _)| now.duration_since(*t).as_secs_f64() <= 60.);
+        self.samples.push((
+            now,
+            [s.cpu, Some(ram), s.gpu, share(s.dedicated, s.capacity)],
+        ));
         self.system = s;
         self.last_system = Some(Instant::now());
         self.sort();
     }
     fn sort(&mut self) {
-        self.system.processes.sort_by(|a, b| {
+        let rows = &mut self.system.processes;
+        let mut n = 0;
+        for i in 0..rows.len() {
+            if self.filter.is_empty()
+                || rows[i].name.to_lowercase().contains(&self.filter)
+                || rows[i].pid.to_string().contains(&self.filter)
+            {
+                rows.swap(i, n);
+                n += 1;
+            }
+        }
+        self.matches = n;
+        rows[..n].sort_by(|a, b| {
             match self.metric {
-                1 => b.cpu.unwrap_or(0.).total_cmp(&a.cpu.unwrap_or(0.)),
-                3 => b.gpu.unwrap_or(0.).total_cmp(&a.gpu.unwrap_or(0.)),
+                1 => b.cpu.unwrap_or(-1.).total_cmp(&a.cpu.unwrap_or(-1.)),
+                3 => b.gpu.unwrap_or(-1.).total_cmp(&a.gpu.unwrap_or(-1.)),
+                4 => b.vram.cmp(&a.vram),
                 _ => b.bytes.cmp(&a.bytes),
             }
             .then_with(|| a.pid.cmp(&b.pid))
         });
+    }
+    pub fn filter(&mut self, value: String) {
+        self.filter = value.trim().to_lowercase();
+        self.first = 0;
+        self.sort();
+    }
+    pub fn scroll(&mut self, cmd: i32, track: usize, cap: usize) {
+        let end = self.matches.saturating_sub(cap);
+        self.first = match cmd {
+            SB_LINEUP => self.first.saturating_sub(1),
+            SB_LINEDOWN => self.first + 1,
+            SB_PAGEUP => self.first.saturating_sub(cap),
+            SB_PAGEDOWN => self.first + cap,
+            SB_THUMBTRACK | SB_THUMBPOSITION => track,
+            SB_TOP => 0,
+            SB_BOTTOM => end,
+            _ => self.first,
+        }
+        .min(end);
+    }
+    pub fn wheel(&mut self, delta: i32, cap: usize) {
+        self.wheel += delta;
+        self.first = self
+            .first
+            .saturating_add_signed(-(self.wheel / 120 * 3) as isize)
+            .min(self.matches.saturating_sub(cap));
+        self.wheel %= 120;
+    }
+    pub fn scroll_info(&mut self, cap: usize) -> SCROLLINFO {
+        self.first = self.first.min(self.matches.saturating_sub(cap));
+        SCROLLINFO {
+            cbSize: size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
+            nMax: self.matches.saturating_sub(1) as i32,
+            nPage: cap as u32,
+            nPos: self.first as i32,
+            ..Default::default()
+        }
     }
     fn target(&self, pt: POINT) -> Option<Jump> {
         if let Some(j) = self.ring.target(pt) {
@@ -235,19 +294,11 @@ impl Board {
             }
             Jump::Sort(metric) => {
                 self.metric = metric;
-                self.page = 0;
+                self.first = 0;
                 self.sort();
                 return None;
             }
             Jump::More(forward) => {
-                if TAB.get() == 52 {
-                    self.page = if forward {
-                        self.page + 1
-                    } else {
-                        self.page.saturating_sub(1)
-                    };
-                    return None;
-                }
                 let cap = self.cap.max(1);
                 if forward && (self.page + 1) * cap < self.folder.children.len() {
                     self.page += 1;
@@ -757,296 +808,287 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
 fn percent(v: Option<f64>) -> String {
     v.map(|x| format!("{x:.1}%")).unwrap_or_else(|| "—".into())
 }
-// Fixed thresholds keep the same load color across pages and sort orders.
-fn heat(value: Option<f64>, memory: bool) -> usize {
-    let limits = if memory {
-        [1., 3., 6., 12.]
-    } else {
-        [2., 10., 25., 50.]
-    };
-    limits.iter().filter(|&&v| value.unwrap_or(0.) >= v).count()
+fn share(value: Option<u64>, total: Option<u64>) -> Option<f64> {
+    Some(100. * value? as f64 / total.filter(|v| *v != 0)? as f64)
 }
-fn thermal(level: usize) -> u32 {
-    if ui::THEME.get() == 2 {
-        [0xffffff, 0xffefc8, 0xffd299, 0xffb292, 0xff9999][level]
+fn heat(v: f64) -> u32 {
+    let t = (v / 50.).clamp(0., 1.).sqrt() as f32;
+    if t < 0.5 {
+        ui::mix(0x39bba6, 0xefb34a, t * 2.)
     } else {
-        [0x1c1f22, 0x493b22, 0x754022, 0x963e2a, 0xa32236][level]
+        ui::mix(0xefb34a, 0xf35454, t * 2. - 1.)
     }
 }
+unsafe fn gradient(dc: HDC, r: RECT, a: u32, b: u32, vertical: bool) {
+    let vertex = |x, y, c: u32| TRIVERTEX {
+        x,
+        y,
+        Red: ((c >> 16) as u16) << 8,
+        Green: ((c >> 8) as u16) << 8,
+        Blue: (c as u16) << 8,
+        Alpha: 0,
+    };
+    let vertices = [vertex(r.left, r.top, a), vertex(r.right, r.bottom, b)];
+    let mesh = [0u32, 1];
+    GdiGradientFill(
+        dc,
+        vertices.as_ptr(),
+        2,
+        mesh.as_ptr().cast(),
+        1,
+        if vertical {
+            GRADIENT_FILL_RECT_V
+        } else {
+            GRADIENT_FILL_RECT_H
+        },
+    );
+}
+unsafe fn trace(dc: HDC, r: RECT, idx: usize, b: &Board, color: u32, bg: u32) {
+    let Some((last, _)) = b.samples.last() else {
+        return;
+    };
+    let duration = last.duration_since(b.samples[0].0).as_secs_f64().max(2.);
+    let mut pts = Vec::<POINT>::with_capacity(34);
+    for (t, values) in &b.samples {
+        if let Some(v) = values[idx] {
+            pts.push(POINT {
+                x: r.right
+                    - (last.duration_since(*t).as_secs_f64() / duration * (r.right - r.left) as f64)
+                        .round() as i32,
+                y: r.bottom - (v.clamp(0., 100.) / 100. * (r.bottom - r.top) as f64).round() as i32,
+            });
+        } else {
+            pts.clear();
+        }
+    }
+    let Some(end) = pts.last().copied() else {
+        return;
+    };
+    let n = pts.len();
+    if n > 1 {
+        let saved = SaveDC(dc);
+        BeginPath(dc);
+        MoveToEx(dc, pts[0].x, r.bottom, nil());
+        PolylineTo(dc, pts.as_ptr(), n as u32);
+        LineTo(dc, end.x, r.bottom);
+        CloseFigure(dc);
+        EndPath(dc);
+        SelectClipPath(dc, RGN_AND);
+        gradient(
+            dc,
+            r,
+            ui::mix(bg, color, 0.54),
+            ui::mix(bg, color, 0.06),
+            true,
+        );
+        RestoreDC(dc, saved);
+        let pen = CreatePen(PS_SOLID, 2, ui::rgb(color));
+        let old = SelectObject(dc, pen);
+        Polyline(dc, pts.as_ptr(), n as i32);
+        SelectObject(dc, old);
+        DeleteObject(pen);
+    }
+    fill(dc, rect(end.x - 3, end.y - 3, 6, 6), color, 6);
+}
+pub fn capacity(height: i32) -> usize {
+    ((height - 356) / 32).max(1) as usize
+}
 unsafe fn system(dc: HDC, x: i32, y: i32, b: &mut Board) {
-    let [_, card, ink, muted, accent, _, line, _] = colors();
+    let [_, card, ink, muted, accent, selected, line, _] = colors();
     let s = &b.system;
-    let hits = &mut b.targets;
+    let metric = if b.metric == 0 { 2 } else { b.metric };
+    let seconds = b
+        .samples
+        .first()
+        .zip(b.samples.last())
+        .map_or(0, |(a, z)| z.0.duration_since(a.0).as_secs());
     text(dc, rect(28, 62, 300, 44), "System activity", ink, 25, true);
     text(
         dc,
-        rect(x - 280, 66, 250, 36),
-        "Live   /   2 second samples",
-        muted,
-        15,
-        false,
-    );
-    if s.memory == 0 {
-        text(
-            dc,
-            rect(28, 110, x - 56, 40),
-            "Reading system counters…",
-            muted,
-            17,
-            false,
-        );
-        return;
-    }
-    let width = (x - 44) / 3;
-    let ram = s.memory.saturating_sub(s.available);
-    for (i, (title, value, detail)) in [
-        (
-            "CPU",
-            percent(s.cpu),
-            format!(
-                "{} logical processors",
-                thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-            ),
-        ),
-        (
-            "Memory",
-            percent(Some(100. * ram as f64 / s.memory as f64)),
-            format!("{} in use of {}", bytes(ram), bytes(s.memory)),
-        ),
-        (
-            "GPU",
-            percent(s.gpu),
-            s.dedicated
-                .map(|v| format!("{} dedicated memory in use", bytes(v)))
-                .unwrap_or_else(|| "Counters unavailable".into()),
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let a = 28 + i as i32 * width;
-        let tile = rect(a, 114, width - 12, 164);
-        let metric = [1, 2, 3][i];
-        hits.push((tile, Jump::Sort(metric)));
-        fill(
-            dc,
-            tile,
-            if b.hover == Some(Jump::Sort(metric)) {
-                colors()[5]
-            } else {
-                card
-            },
-            6,
-        );
-        if b.metric == metric || (b.metric == 0 && metric == 2) {
-            fill(
-                dc,
-                rect(a + 2, 114, width - 16, 3),
-                [accent, 0x31b6ad, 0xab89ec][i],
-                0,
-            );
-        }
-        text(
-            dc,
-            rect(a + 17, 123, width - 44, 26),
-            title,
-            muted,
-            16,
-            true,
-        );
-        text(dc, rect(a + 17, 149, width - 44, 40), &value, ink, 30, true);
-        text(
-            dc,
-            rect(a + 17, 188, width - 44, 24),
-            &detail,
-            muted,
-            15,
-            false,
-        );
-        let w = width - 48;
-        for j in 0..60 {
-            let left = a + 17 + j * w / 60;
-            fill(dc, rect(left, 263, 3, 2), line, 0);
-            if let Some(point) = b.samples.iter().rev().nth((59 - j) as usize) {
-                let h = (point[i] * 0.42) as i32;
-                fill(
-                    dc,
-                    rect(left, 264 - h, (w / 60 - 1).max(2), h + 1),
-                    [accent, 0x168687, 0x9060d4][i],
-                    3,
-                );
-            }
-        }
-    }
-    text(
-        dc,
-        rect(29, 285, x - 60, 27),
-        &format!(
-            "{}   ·   Busiest GPU engine across adapters   ·   {} of {} processes readable",
-            s.adapter,
-            s.processes.len(),
-            s.all
-        ),
+        rect(x - 254, 66, 226, 36),
+        &format!("Live    ·    {seconds}s history    ·    2s samples"),
         muted,
         14,
         false,
     );
-    fill(dc, rect(28, 322, x - 56, y - 345), card, 6);
-    let cap = ((y - 478) / 32).max(1) as usize;
-    b.page = b.page.min(s.processes.len().saturating_sub(1) / cap);
-    let metric = if b.metric == 0 { 2 } else { b.metric };
-    let start = b.page * cap;
-    b.icons
-        .retain(&s.processes[start..(start + cap).min(s.processes.len())]);
-    let maximum = s.processes.first().map_or(1, |p| p.bytes).max(1);
-    text(dc, rect(46, 330, x - 580, 32), "Processes", ink, 18, true);
-    text(dc, rect(x - 527, 330, 78, 32), "PID", muted, 14, true);
-    for (a, w, label, id) in [
-        (x - 447, 100, "CPU", 1),
-        (x - 337, 100, "GPU", 3),
-        (x - 227, 180, "Memory", 2),
-    ] {
-        link(
-            dc,
-            rect(a, 330, w, 31),
-            &format!("{} {}", label, if id == metric { "↓" } else { "" }),
-            Jump::Sort(id),
-            hits,
-        );
-    }
-    for (i, p) in s.processes.iter().skip(start).take(cap).enumerate() {
-        let top = 368 + i as i32 * 32;
-        let row = rect(37, top, x - 74, 31);
-        let cmd = Jump::Inspect(p.pid, p.created);
-        hits.push((row, cmd));
-        if b.hover == Some(cmd) || b.focus == Some((p.pid, p.created)) {
-            fill(dc, row, colors()[5], 3);
-        }
-        b.icons.draw(dc, 46, top + 7, p);
-        text(dc, rect(72, top, x - 607, 31), &p.name, ink, 15, false);
-        let mem = Some(100. * p.bytes as f64 / s.memory as f64);
-        let levels = [heat(p.cpu, false), heat(mem, true), heat(p.gpu, false)];
-        for (left, width, idx) in [(x - 447, 100, 0), (x - 337, 100, 2), (x - 227, 180, 1)] {
-            if levels[idx] > 0 {
-                fill(dc, rect(left, top + 1, width, 29), thermal(levels[idx]), 4);
-            }
+    let width = (x - 44) / 4;
+    let ram = s.memory.saturating_sub(s.available);
+    let amount = |v: Option<u64>| v.map(bytes).unwrap_or_else(|| "—".into());
+    let labels = ["CPU", "RAM", "GPU", "VRAM"];
+    let values = [
+        percent(s.cpu),
+        percent(share(Some(ram), Some(s.memory))),
+        percent(s.gpu),
+        amount(s.dedicated),
+    ];
+    let details = [
+        format!(
+            "{} logical processors",
+            thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        ),
+        format!("{} / {}", bytes(ram), bytes(s.memory)),
+        "Busiest engine".into(),
+        s.capacity.map_or_else(
+            || "Dedicated memory".into(),
+            |v| format!("{} dedicated", bytes(v)),
+        ),
+    ];
+    for i in 0..4 {
+        let a = 28 + i as i32 * width;
+        let tile = rect(a, 114, width - 12, 164);
+        let action = Jump::Sort(i + 1);
+        b.targets.push((tile, action));
+        let bg = if b.hover == Some(action) {
+            selected
+        } else {
+            card
+        };
+        let color = [accent, 0x28bba6, 0xb18af0, 0xe59b50][i];
+        fill(dc, tile, bg, 6);
+        if metric == i + 1 {
+            fill(dc, rect(a + 2, 114, width - 16, 3), color, 0);
         }
         text(
             dc,
-            rect(x - 527, top, 78, 31),
+            rect(a + 14, 122, width - 36, 24),
+            labels[i],
+            muted,
+            16,
+            true,
+        );
+        text(
+            dc,
+            rect(a + 14, 146, width - 36, 36),
+            &values[i],
+            ink,
+            27,
+            true,
+        );
+        text(
+            dc,
+            rect(a + 14, 182, width - 36, 22),
+            &details[i],
+            muted,
+            14,
+            false,
+        );
+        for dy in [211, 237, 263] {
+            fill(dc, rect(a + 14, dy, width - 40, 1), line, 0);
+        }
+        trace(dc, rect(a + 14, 211, width - 41, 52), i, b, color, bg);
+    }
+    fill(dc, rect(28, 294, x - 56, y - 312), card, 6);
+    text(
+        dc,
+        rect(46, 303, 250, 32),
+        &format!("Processes   {}", b.matches),
+        ink,
+        18,
+        true,
+    );
+    let w = ((x - 342) / 4).clamp(102, 134);
+    let left = x - 61 - w * 4;
+    text(dc, rect(left - 77, 342, 72, 30), "PID", muted, 14, true);
+    for (i, label) in labels.iter().enumerate() {
+        let head = rect(left + w * i as i32, 342, w - 6, 30);
+        let action = Jump::Sort(i + 1);
+        b.targets.push((head, action));
+        if metric == i + 1 || b.hover == Some(action) {
+            fill(dc, head, selected, 4);
+        }
+        text(
+            dc,
+            rect(head.left + 10, 342, w - 18, 30),
+            &format!("{label} {}", if metric == i + 1 { "↓" } else { "" }),
+            if metric == i + 1 { accent } else { muted },
+            15,
+            true,
+        );
+    }
+    let cap = capacity(y - 48);
+    let start = b.first.min(b.matches.saturating_sub(cap));
+    let rows = &s.processes[start..(start + cap).min(b.matches)];
+    b.icons.retain(rows);
+    if rows.is_empty() {
+        text(
+            dc,
+            rect(46, 382, x - 100, 32),
+            if s.memory == 0 {
+                "Reading system counters…"
+            } else {
+                "No matching processes"
+            },
+            muted,
+            16,
+            false,
+        );
+    }
+    for (i, p) in rows.iter().enumerate() {
+        let top = 378 + i as i32 * 32;
+        let row = rect(37, top, x - 92, 31);
+        let cmd = Jump::Inspect(p.pid, p.created);
+        b.targets.push((row, cmd));
+        let bg = if b.hover == Some(cmd) || b.focus == Some((p.pid, p.created)) {
+            fill(dc, row, selected, 3);
+            selected
+        } else {
+            card
+        };
+        b.icons.draw(dc, 46, top + 7, p);
+        text(dc, rect(72, top, left - 158, 31), &p.name, ink, 15, false);
+        text(
+            dc,
+            rect(left - 77, top, 74, 31),
             &p.pid.to_string(),
             muted,
             14,
             false,
         );
-        text(
-            dc,
-            rect(x - 435, top, 85, 31),
-            &percent(p.cpu),
-            ink,
-            15,
-            false,
-        );
-        text(
-            dc,
-            rect(x - 325, top, 85, 31),
-            &percent(p.gpu),
-            ink,
-            15,
-            false,
-        );
-        text(
-            dc,
-            rect(x - 215, top, 97, 31),
-            &bytes(p.bytes),
-            ink,
-            15,
-            true,
-        );
-        let ratio = match metric {
-            1 => p.cpu.unwrap_or_default() / 100.,
-            3 => p.gpu.unwrap_or_default() / 100.,
-            _ => p.bytes as f64 / maximum as f64,
-        };
-        fill(dc, rect(x - 122, top + 12, 72, 7), line, 2);
-        if ratio > 0. {
-            fill(
+        let readings = [
+            p.cpu,
+            share(p.bytes, Some(s.memory)),
+            p.gpu,
+            share(p.vram, s.capacity),
+        ];
+        for (j, value) in [
+            percent(p.cpu),
+            amount(p.bytes),
+            percent(p.gpu),
+            amount(p.vram),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let a = left + w * j as i32;
+            if let Some(v) = readings[j].filter(|v| *v > 0.) {
+                let load = if j % 2 == 1 { v * 4. } else { v };
+                let color = heat(load);
+                let opacity = (load / 50.).min(1.).sqrt() as f32;
+                gradient(
+                    dc,
+                    rect(a, top + 1, w - 6, 29),
+                    ui::mix(bg, color, 0.09 + opacity * 0.44),
+                    ui::mix(bg, color, opacity * 0.10),
+                    false,
+                );
+                fill(
+                    dc,
+                    rect(a, top + 1, 2, 29),
+                    ui::mix(bg, color, 0.22 + opacity * 0.78),
+                    0,
+                );
+            }
+            text(
                 dc,
-                rect(x - 122, top + 12, ((ratio * 72.) as i32).max(1), 7),
-                [accent, 0x31b6ad, 0xab89ec][metric - 1],
-                2,
+                rect(a + 10, top, w - 18, 31),
+                value,
+                if value == "—" { muted } else { ink },
+                15,
+                false,
             );
         }
-    }
-    text(dc, rect(x - 491, y - 62, 50, 32), "Low", muted, 14, false);
-    for i in 1..=4 {
-        fill(
-            dc,
-            rect(x - 465 + i * 18, y - 52, 16, 12),
-            thermal(i as usize),
-            2,
-        );
-    }
-    text(
-        dc,
-        rect(x - 367, y - 62, 100, 32),
-        "High load",
-        muted,
-        14,
-        false,
-    );
-    let detail = match b.focus {
-        None => "Select a chart to sort or click a process to follow its live usage.".into(),
-        Some(key) => s
-            .processes
-            .iter()
-            .find(|p| (p.pid, p.created) == key)
-            .map(|p| {
-                format!(
-                    "{}    ·    PID {}      CPU  {}      GPU  {}      Working set  {}",
-                    p.name,
-                    p.pid,
-                    percent(p.cpu),
-                    percent(p.gpu),
-                    bytes(p.bytes)
-                )
-            })
-            .unwrap_or_else(|| "Process ended or no longer readable.".into()),
-    };
-    fill(dc, rect(38, y - 107, x - 76, 36), colors()[5], 4);
-    text(dc, rect(49, y - 107, x - 100, 36), &detail, ink, 15, true);
-    text(
-        dc,
-        rect(49, y - 62, 200, 32),
-        &format!(
-            "{}–{} of {}",
-            (start + 1).min(s.processes.len()),
-            (start + cap).min(s.processes.len()),
-            s.processes.len()
-        ),
-        muted,
-        14,
-        false,
-    );
-    if b.page > 0 {
-        link(
-            dc,
-            rect(x - 234, y - 62, 94, 31),
-            "Previous",
-            Jump::More(false),
-            hits,
-        );
-    }
-    if start + cap < s.processes.len() {
-        link(
-            dc,
-            rect(x - 131, y - 62, 78, 31),
-            "Next",
-            Jump::More(true),
-            hits,
-        );
     }
 }
 pub unsafe fn paint(dc: HDC, x: i32, y: i32) {
@@ -1094,16 +1136,25 @@ mod tests {
                 pid,
                 created: 1,
                 name: String::new(),
-                bytes,
+                bytes: Some(bytes),
+                vram: Some(pid as u64),
                 cpu: Some(cpu),
                 gpu: Some(gpu),
             });
         }
-        for (metric, pid) in [(1, 2), (2, 1), (3, 3)] {
+        for (metric, pid) in [(1, 2), (2, 1), (3, 3), (4, 3)] {
             b.metric = metric;
             b.sort();
             assert_eq!(b.system.processes[0].pid, pid);
         }
+        b.filter("2".into());
+        assert_eq!(b.matches, 1);
+        assert_eq!(b.system.processes[0].pid, 2);
+        b.filter(String::new());
+        b.wheel(-120, 1);
+        assert_eq!(b.first, 2);
+        b.scroll(SB_PAGEUP, 0, 1);
+        assert_eq!(b.first, 1);
         let (tx, _) = mpsc::channel();
         b.targets.push((rect(0, 0, 30, 30), Jump::Inspect(3, 1)));
         for expected in [Some((3, 1)), None] {
@@ -1114,10 +1165,10 @@ mod tests {
 }
 
 #[test]
-fn heat_scales_are_absolute() {
-    assert_eq!(heat(None, false), 0);
-    assert_eq!(heat(Some(1.9), false), 0);
-    assert_eq!(heat(Some(50.), false), 4);
-    assert_eq!(heat(Some(12.), true), 4);
-    assert_eq!(heat(Some(2.), true), 1);
+fn gradients_and_counters() {
+    assert_eq!(share(None, Some(10)), None);
+    assert_eq!(share(Some(1), Some(0)), None);
+    assert_eq!(share(Some(5), Some(10)), Some(50.));
+    assert_ne!(heat(10.), heat(11.));
+    assert_eq!(heat(100.), heat(150.));
 }

@@ -52,6 +52,17 @@ fn board_point(l: LPARAM) -> POINT {
         y: (l >> 16) as i16 as i32 + 48,
     }
 }
+unsafe fn process_capacity(h: HWND) -> usize {
+    let mut r = RECT::default();
+    GetClientRect(h, &mut r);
+    dashboard::capacity(r.bottom)
+}
+unsafe fn refresh_processes(h: HWND) {
+    let cap = process_capacity(h);
+    let info = STATE.with_borrow_mut(|b| b.scroll_info(cap));
+    SetScrollInfo(GetDlgItem(h, 56), SB_CTL, &info, 1);
+    InvalidateRect(h, nil(), 0);
+}
 const ACTION: u32 = WM_APP + 1;
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
@@ -110,9 +121,25 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             SetDCBrushColor(dc, ui::rgb(bg));
             GetStockObject(DC_BRUSH) as _
         }
+        WM_VSCROLL if TAB.get() == 52 && l != 0 && GetDlgCtrlID(l as HWND) == 56 => {
+            let mut info = SCROLLINFO {
+                cbSize: size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_TRACKPOS,
+                ..Default::default()
+            };
+            GetScrollInfo(l as HWND, SB_CTL, &mut info);
+            let cap = process_capacity(h);
+            STATE.with_borrow_mut(|b| b.scroll((w & 65535) as i32, info.nTrackPos as usize, cap));
+            refresh_processes(h);
+            0
+        }
         WM_COMMAND => {
             let id = w & 65535;
-            if id == 8 && w >> 16 == LBN_SELCHANGE as usize {
+            if id == 55 && w >> 16 == EN_CHANGE as usize {
+                let value = input(l as HWND);
+                STATE.with_borrow_mut(|b| b.filter(value));
+                refresh_processes(h);
+            } else if id == 8 && w >> 16 == LBN_SELCHANGE as usize {
                 PostMessageW(h, ACTION, 40, 0);
             } else if id == 8 && w >> 16 == LBN_DBLCLK as usize {
                 PostMessageW(h, ACTION, 43, 0);
@@ -270,6 +297,20 @@ unsafe fn run() -> anyhow::Result<()> {
         SendMessageW(item, WM_SETFONT, font as _, 1);
         item
     };
+    let process_search = child(
+        55,
+        w!("EDIT"),
+        "",
+        WS_TABSTOP | ES_AUTOHSCROLL as u32 | WS_BORDER,
+    );
+    SendMessageW(
+        process_search,
+        EM_SETCUEBANNER,
+        1,
+        w!("Search processes or PID") as _,
+    );
+    SendMessageW(process_search, EM_SETMARGINS, 3, 0x80008);
+    let scrollbar = child(56, w!("SCROLLBAR"), "", SBS_VERT as u32);
     let edit = child(1, w!("EDIT"), "", WS_TABSTOP | ES_AUTOHSCROLL as u32);
     SendMessageW(
         edit,
@@ -364,7 +405,7 @@ unsafe fn run() -> anyhow::Result<()> {
             (&dark as *const i32).cast(),
             4,
         );
-        for ctl in [pane, list] {
+        for ctl in [pane, list, scrollbar] {
             SetWindowTheme(
                 ctl,
                 if dark != 0 {
@@ -560,7 +601,11 @@ unsafe fn run() -> anyhow::Result<()> {
                 {
                     MessageBoxW(h, wide(&e.to_string()).as_ptr(), w!("Better Search"), MB_OK);
                 }
-                InvalidateRect(h, nil(), 0);
+                if TAB.get() == 52 {
+                    refresh_processes(h);
+                } else {
+                    InvalidateRect(h, nil(), 0);
+                }
                 continue;
             }
             if msg.wParam == 19 && TAB.get() != 50 {
@@ -631,6 +676,15 @@ unsafe fn run() -> anyhow::Result<()> {
                     for (i, n) in roots.iter().enumerate() {
                         layout.place(*n, 10, 191 + i as i32 * 36, 167, 35, expanded);
                     }
+                    layout.place(process_search, x - 349, 257, 303, 28, TAB.get() == 52);
+                    layout.place(
+                        scrollbar,
+                        x - 49,
+                        330,
+                        14,
+                        dashboard::capacity(y) as i32 * 32,
+                        TAB.get() == 52,
+                    );
                     layout.place(updater, 10, y - 73, 166, 32, expanded);
                     layout.place(float, if expanded { 140 } else { 12 }, 16, 37, 41, true);
                     let pw = ui::preview_width(x);
@@ -667,7 +721,10 @@ unsafe fn run() -> anyhow::Result<()> {
                         label(float, title)
                     }
                     layout.apply();
-                    if !search {
+                    if TAB.get() == 52 {
+                        refresh_processes(h);
+                    }
+                    if !search && GetFocus() != process_search {
                         SetFocus(tabs[TAB.get() - 50]);
                     } else if tabs.contains(&GetFocus()) {
                         SetFocus(edit);
@@ -1217,7 +1274,7 @@ unsafe fn run() -> anyhow::Result<()> {
                         if ticket == watch.load(Ordering::Relaxed) && TAB.get() == 52 =>
                     {
                         STATE.with_borrow_mut(|b| b.update(data));
-                        InvalidateRect(h, nil(), 0);
+                        refresh_processes(h);
                     }
                     Event::Storage(epoch, result) if TAB.get() == 51 => {
                         STATE.with_borrow_mut(|b| {
@@ -1434,6 +1491,34 @@ unsafe fn run() -> anyhow::Result<()> {
         if msg.message == WM_SYSKEYDOWN && msg.hwnd == list && msg.wParam == VK_RETURN as usize {
             PostMessageW(h, ACTION, 47, 0);
             continue;
+        }
+        if TAB.get() == 52 {
+            if msg.message == WM_MOUSEWHEEL {
+                let cap = process_capacity(h);
+                STATE.with_borrow_mut(|b| b.wheel((msg.wParam >> 16) as i16 as i32, cap));
+                refresh_processes(h);
+                continue;
+            }
+            if msg.message == WM_KEYDOWN {
+                if msg.wParam == b'F' as usize && GetKeyState(VK_CONTROL as i32) < 0 {
+                    SetFocus(process_search);
+                    SendMessageW(process_search, EM_SETSEL, 0, -1);
+                    continue;
+                }
+                let cmd = match msg.wParam as u16 {
+                    VK_PRIOR => Some(SB_PAGEUP),
+                    VK_NEXT => Some(SB_PAGEDOWN),
+                    VK_HOME if msg.hwnd != process_search => Some(SB_TOP),
+                    VK_END if msg.hwnd != process_search => Some(SB_BOTTOM),
+                    _ => None,
+                };
+                if let Some(cmd) = cmd {
+                    let cap = process_capacity(h);
+                    STATE.with_borrow_mut(|b| b.scroll(cmd, 0, cap));
+                    refresh_processes(h);
+                    continue;
+                }
+            }
         }
         if msg.message == WM_KEYDOWN && TAB.get() == 51 && msg.wParam == VK_BACK as usize {
             STATE.with_borrow_mut(|b| b.back(&db, &send));

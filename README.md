@@ -2,7 +2,7 @@
 
 A native Windows file finder written in Rust. Search a disk-backed index, monitor NTFS changes and inspect results without keeping millions of names in the application heap.
 
-[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.4/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.4)
+[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.5/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.5)
 
 ![Graphite desktop with a sample directory](preview.png)
 
@@ -58,7 +58,7 @@ Regular filters are separated by spaces. Other options include max:500kb and sor
 
 **Storage** opens an interactive donut chart of all indexed drives. Hover a slice to see the name, size and share. The inner ring shows the current level. The outer ring gives direct access to large subfolders of up to eight parents, with gray segments for the remaining space. Click a breadcrumb to jump back, use Backspace or the center to move up one level, or switch to Treemap for a rectangular view. Click a drive or a folder in the map or ranked list to drill down. Hover to match a block with its row, use Up to return and click a file to reveal it in Explorer. Switch between logical size and estimated on-disk allocation. Totals are per indexed path. Hard links, hidden files, exclusions and filesystem overhead can cause differences from the drive usage bars.
 
-**System** samples every two seconds while active. Click CPU, Memory or GPU to rank readable processes. Click a row to follow it across samples and click again to clear it. Memory is the process working set and may include shared pages. GPU figures use the busiest reported engine. Missing counters appear as dashes. Visible rows load small icons from local executables when available. The heat scale goes from amber to red at 2%, 10%, 25% and 50% for CPU or GPU utilization. Working set thresholds are 1%, 3%, 6% and 12% of physical RAM. Colors indicate usage, not temperature.
+**System** samples every two seconds while active. Each chart shows up to one minute of history on a 0–100% scale. Click a chart or column to rank processes by CPU, RAM, GPU or VRAM. Press Ctrl+F to filter by name or PID. Scroll with the wheel, scrollbar or Page Up and Page Down. Click a row to highlight it. Protected processes stay listed with dashes for unavailable readings. RAM shows the working set. GPU shows the busiest reported engine. VRAM shows dedicated memory across adapters. Shared allocations can appear in multiple processes, so summing rows can exceed the system total. Gradients reflect load, with warmer colors for higher usage. Visible rows load small icons from local executables when available.
 
 ## One live NTFS index
 
