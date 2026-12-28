@@ -49,7 +49,14 @@ section:not(.hero) p{margin-left:0}
 strong,code{font:16px Consolas,monospace;color:#c2e8ff}
 .track{background:#202f40;height:15px;border-radius:4px;margin:9px 0 23px}
 .track b{display:block;height:100%;background:#8398b5;border-radius:4px;transition:width .28s}
-.track:first-of-type b,.line:first-child + .track b{background:#65dfd0}
+.line:first-child + .track b{background:linear-gradient(90deg,#4faae4,#65dfd0)}
+.policies{display:flex;flex-wrap:wrap;justify-content:center;gap:6px 18px;margin-top:10px;font-size:13px}
+.policies a{color:#abc4da;text-decoration:underline;text-underline-offset:3px;text-decoration-color:#45617c}
+.stamp{font:12px/1.6 Consolas,monospace;color:var(--blue);letter-spacing:1px;margin-bottom:16px}
+.range{display:block;position:absolute;right:0;top:18px;font-size:12px;font-variant-numeric:tabular-nums}
+.track{position:relative;margin-bottom:36px}
+#speed{border-top:1px solid var(--rule)}
+footer{flex-wrap:wrap;gap:12px}
 .fine{font-size:16px}
 .start,footer{border-top:1px solid var(--rule)}
 .start div:not(.eyebrow){border-bottom:1px solid var(--rule);padding:16px 0;color:var(--sub)}

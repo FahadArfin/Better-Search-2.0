@@ -1,14 +1,12 @@
 <div align="center">
 
-# Better Search 2.0
+[![Better Search 2.0 for Windows](docs/assets/wordmark.svg)](https://fahadarfin.github.io/Better-Search-2.0/)
 
-**Find files across millions of paths. Keep the index on disk.**
+**Find files, preview documents and explore disk usage in a native Rust app.**
 
-Native Windows desktop and CLI · Rust · SQLite FTS5 · NTFS journal updates
+[**Download for Windows x64 ↓**](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.19/better-search.exe)　·　[Website](https://fahadarfin.github.io/Better-Search-2.0/)　·　[CLI & checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.19)　·　[User guide](GUIDE.md)
 
-[**Download for Windows x64 ↓**](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.18/better-search.exe)　·　[Website](https://fahadarfin.github.io/Better-Search-2.0/)　·　[CLI & checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.18)　·　[User guide](GUIDE.md)
-
-Portable, unsigned preview **v0.4.18**
+Portable, unsigned preview **v0.4.19**  ·  [MIT license](LICENSE)  ·  [Privacy policy](PRIVACY.md)  ·  [Code signing policy](CODE_SIGNING.md)
 
 </div>
 
@@ -16,7 +14,23 @@ Portable, unsigned preview **v0.4.18**
 
 Search by filename, narrow results by size or date, and press **F3** to check a document, image or video before opening it. Better Search reads results in batches of 200 and keeps up to three batches in the list. The full index lives in a local SQLite database.
 
-## Search speed compared with Everything
+## Memory compared with Everything
+
+On December 28, 2026, Better Search indexed **7.43 million entries** on a Windows 11 PC. Its median working set was **41.5 MiB** compared with **838.5 MiB** for Everything on the same machine. We sampled both running desktops and the Everything service once per second for 60 readings.
+
+| Process | Median working set | Median private bytes |
+| :--- | ---: | ---: |
+| **Better Search 0.4.15** | **41.5 MiB** | **15.8 MiB** |
+| Everything 1.4.1.1022 | 838.5 MiB | 872.7 MiB |
+| Everything service, reported separately | 4.5 MiB | 4.0 MiB |
+
+Working set measures resident memory. Private bytes measure private committed memory. Better Search was displaying System and Everything was in the background. The two sessions had different uptimes and potentially different index coverage. Windows can also cache data outside these processes. Your results will vary.
+
+[Interactive chart](https://fahadarfin.github.io/Better-Search-2.0/#memory) · [Method and ranges](docs/benchmarks/README.md) · [Raw samples](docs/benchmarks/samples.csv) · [Run the sampler](docs/benchmarks/measure.ps1) · [Earlier search timings](GUIDE.md#earlier-search-and-indexing-measurements)
+
+<details>
+<summary><b>Search speed compared with Everything</b> · 480 timed commands</summary>
+
 
 We timed **480 commands** on one Windows 11 PC. Both apps searched C: and E: for the same 12 filename fragments, returning up to 200 paths per command. Each cell shows **median / p95** elapsed time over 120 warm runs. Lower is faster.
 
@@ -31,19 +45,7 @@ The indexes differed in coverage and freshness (7.43M vs 7.58M entries). Everyth
 
 [Interactive results](https://fahadarfin.github.io/Better-Search-2.0/#speed) · [All queries and methodology](docs/benchmarks/search.md) · [Raw timings](docs/benchmarks/search.csv) · [Reproduce the test](docs/benchmarks/search.py)
 
-## Memory compared with Everything
-
-On one Windows 11 PC, Better Search had **7.43 million indexed entries** and a **41.5 MiB median working set**. We sampled both running desktops and the Everything service once per second for 60 readings.
-
-| Process | Median working set | Median private bytes |
-| :--- | ---: | ---: |
-| **Better Search 0.4.15** | **41.5 MiB** | **15.8 MiB** |
-| Everything 1.4.1.1022 | 838.5 MiB | 872.7 MiB |
-| Everything service, reported separately | 4.5 MiB | 4.0 MiB |
-
-Working set measures resident memory. Private bytes measure private committed memory. Better Search was displaying System and Everything was in the background. The two sessions had different uptimes and potentially different index coverage. Windows can also cache data outside these processes. Your results will vary.
-
-[Method and ranges](docs/benchmarks/README.md) · [Raw samples](docs/benchmarks/samples.csv) · [Run the sampler](docs/benchmarks/measure.ps1) · [Earlier search timings](GUIDE.md#earlier-search-and-indexing-measurements)
+</details>
 
 ## Explore the desktop
 
@@ -70,6 +72,8 @@ Screenshots show v0.4.17 with a sample project and a filtered live process view.
 **Local storage** · The index contains unencrypted names, paths and metadata under `%LOCALAPPDATA%\BetterSearch`. Rebuilds need temporary disk space. Drives without readable NTFS journals need manual refreshes.
 
 **SSD-friendly mode** is on by default. Journal checks wait 60–180 seconds between passes. Use **Refresh** to check now or **Settings → Read / write activity** to see session counters. [How background updates work](GUIDE.md#background-io)
+
+**Code signing policy** · We are seeking free signing through the SignPath Foundation. Current previews are unsigned. [Review the signing process](CODE_SIGNING.md) before downloading.
 
 **Updates** · Use **Update** in the sidebar to check GitHub. Download the optional CLI separately.
 

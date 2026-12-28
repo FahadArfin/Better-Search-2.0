@@ -19,14 +19,15 @@
 <main>
 <section class="hero">
 <svg id="terrain" viewBox="0 0 1500 740" preserveAspectRatio="none" aria-hidden="true"></svg>
-<div class="eyebrow"><i></i> Windows x64 &nbsp; / &nbsp; v0.4.18 preview</div>
+<div class="eyebrow"><i></i> Windows x64 &nbsp; / &nbsp; v0.4.19 preview</div>
 <h1>Find your files.<br><span>Keep your RAM.</span></h1>
-<p>Search millions of filenames with a local index that lives on disk. Preview files, map storage and inspect running apps in one Windows desktop.</p>
+<p>Search millions of filenames with a local, disk-backed index. Preview files, map storage and inspect running apps in one Windows app.</p>
 <div class="actions">
-<a class="download" href="https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.18/better-search.exe"><svg viewBox="0 0 20 20" aria-hidden="true"><path fill="currentColor" stroke="none" d="M1 2.9 9 1.8V9H1zm9.4-1.3L19 .4V9h-8.6zM1 10.4h8v7.2l-8-1.1zm9.4 0H19V19l-8.6-1.2z"/></svg>Download for Windows</a>
-<a class="secondary" href="#speed">See benchmarks ↓</a>
+<a class="download" href="https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.19/better-search.exe"><svg viewBox="0 0 20 20" aria-hidden="true"><path fill="currentColor" stroke="none" d="M1 2.9 9 1.8V9H1zm9.4-1.3L19 .4V9h-8.6zM1 10.4h8v7.2l-8-1.1zm9.4 0H19V19l-8.6-1.2z"/></svg>Download for Windows</a>
+<a class="secondary" href="#memory">See benchmarks ↓</a>
 </div>
-<small>Portable · Unsigned preview · <a href="https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.18">CLI &amp; checksums ↗</a></small>
+<small>Portable · Unsigned preview · <a href="https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.19">CLI &amp; checksums ↗</a></small>
+<div class="policies"><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/LICENSE">MIT license</a><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/PRIVACY.md">Privacy policy</a><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/CODE_SIGNING.md">Code signing policy</a></div>
 </section>
 <section id="tour" aria-label="Desktop tour">
 <div class="switch" role="group" aria-label="Choose screenshot">
@@ -38,6 +39,29 @@
 <a id="zoom" href="assets/search.png"><img id="screen" width="1204" height="791" src="assets/search.png" alt="Atlas search results and a first-page PDF preview"></a>
 <figcaption aria-live="polite">Filter by extension, size or date. Press F3 to preview the selected file.</figcaption>
 </figure>
+</section>
+<section id="memory">
+<div class="eyebrow">Field test &nbsp; / &nbsp; Windows 11</div>
+<h2>How much memory?</h2>
+<p>We sampled both apps once a second for a minute on one Windows 11 PC. Better Search had 7.43 million entries across two drives.</p>
+<div class="chart">
+<div class="stamp">28 DEC 2026  /  60 SAMPLES  /  MEDIAN</div>
+<div class="switch" role="group" aria-label="Memory metric">
+<button aria-pressed="true" data-metric="working">Working set</button>
+<button aria-pressed="false" data-metric="private">Private bytes</button>
+</div>
+<div aria-live="polite">
+<div class="line">Better Search 0.4.15 <strong>41.5 MiB</strong></div>
+<div class="track"><b style="width:4.61%"></b></div>
+<div class="line">Everything 1.4.1.1022 <strong>838.5 MiB</strong></div>
+<div class="track"><b style="width:93.17%"></b></div>
+<div class="line">Everything service <strong>4.5 MiB</strong></div>
+<div class="track"><b style="width:0.5%"></b></div>
+<small id="note">Median resident memory, including shared pages. Scale 0–900 MiB.</small>
+</div>
+</div>
+<p class="fine">Better Search was on System. Everything was in the background. Uptime and index coverage may differ. Windows can cache files outside these processes. These readings describe one session.</p>
+<div class="links"><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/docs/benchmarks/README.md">Read the method ↗</a><a href="benchmarks/samples.csv" download>Raw CSV ↓</a><a href="benchmarks/measure.ps1" download>PowerShell sampler ↓</a><a href="#speed">Search speed ↓</a></div>
 </section>
 <section id="speed">
 <div class="eyebrow">Field test &nbsp; / &nbsp; Windows 11</div>
@@ -59,28 +83,6 @@
 <p class="fine">These warm command-line timings include process startup, result output and ES communication with Everything. Desktop typing and rendering are outside the test. The indexes held 7.43 and 7.58 million entries respectively.</p>
 <div class="links"><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/docs/benchmarks/search.md">Read the method ↗</a><a href="benchmarks/search.csv" download>Raw CSV ↓</a><a href="#memory">Compare RAM ↓</a></div>
 </section>
-<section id="memory">
-<div class="eyebrow">Field test &nbsp; / &nbsp; Windows 11</div>
-<h2>How much memory?</h2>
-<p>We sampled both apps on one PC every second for 60 readings. Better Search had 7.43 million entries across two drives.</p>
-<div class="chart">
-<div class="switch" role="group" aria-label="Memory metric">
-<button aria-pressed="true" data-metric="working">Working set</button>
-<button aria-pressed="false" data-metric="private">Private bytes</button>
-</div>
-<div aria-live="polite">
-<div class="line">Better Search 0.4.15 <strong>41.5 MiB</strong></div>
-<div class="track"><b style="width:4.61%"></b></div>
-<div class="line">Everything 1.4.1.1022 <strong>838.5 MiB</strong></div>
-<div class="track"><b style="width:93.17%"></b></div>
-<div class="line">Everything service <strong>4.5 MiB</strong></div>
-<div class="track"><b style="width:0.5%"></b></div>
-<small id="note">Median resident memory, including shared pages. Scale 0–900 MiB.</small>
-</div>
-</div>
-<p class="fine">Better Search was on System. Everything was in the background. Uptime and index coverage may differ. Windows can cache files outside these processes. These readings describe one session.</p>
-<div class="links"><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/docs/benchmarks/README.md">Read the method ↗</a><a href="benchmarks/samples.csv" download>Raw CSV ↓</a><a href="benchmarks/measure.ps1" download>PowerShell sampler ↓</a></div>
-</section>
 <section class="start">
 <div class="eyebrow">Quick start</div>
 <h2>Try a search.</h2>
@@ -90,6 +92,6 @@
 <div><code>drive:E type:video min:1gb</code>Large videos on E</div>
 </section>
 </main>
-<footer>Better Search 2.0 <a href="https://github.com/FahadArfin/Better-Search-2.0/issues">Report an issue ↗</a></footer>
+<footer><span>We’re applying to the SignPath Foundation. This preview is unsigned.<br><a href="https://github.com/FahadArfin/Better-Search-2.0/blob/main/CODE_SIGNING.md">Code signing policy ↗</a></span> <a href="https://github.com/FahadArfin/Better-Search-2.0/issues">Report an issue ↗</a></footer>
 </body>
 </html>

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="238" viewBox="0 0 1200 238" role="img" aria-labelledby="title sub">
+  <title id="title">Better Search 2.0</title>
+  <desc id="sub">Windows file search with a disk-backed index</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2=".3"><stop stop-color="#091321"/><stop offset="1" stop-color="#112f48"/></linearGradient>
+    <linearGradient id="light"><stop stop-color="#8beadf"/><stop offset="1" stop-color="#76afff"/></linearGradient>
+    <path id="wave" d="M510 243 C730 290 806 29 967 55 S1090 176 1230 63"/>
+    <g id="bundle" fill="none" stroke="url(#light)">
+      <use href="#wave"/><use href="#wave" y="7"/><use href="#wave" y="14"/><use href="#wave" y="21"/><use href="#wave" y="28"/>
+    </g>
+    <clipPath id="edge"><rect width="1200" height="238" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#edge)">
+    <rect width="1200" height="238" fill="url(#sky)"/>
+    <g opacity=".35"><use href="#bundle" y="-35"/><use href="#bundle"/><use href="#bundle" y="35"/><use href="#bundle" y="70"/><use href="#bundle" y="105"/><use href="#bundle" y="140"/></g>
+    <g fill="none" stroke-width="9" stroke-linecap="round">
+      <circle cx="108" cy="111" r="46" stroke="#e8f4ff"/><path d="M142 145l33 33" stroke="#e8f4ff"/>
+      <path d="M87 102h42m-42 18h26" stroke="#69dccd" stroke-width="7"/>
+    </g>
+    <g font-family="Segoe UI, Arial, sans-serif">
+      <text x="214" y="119" fill="#f4f9ff" font-weight="700" font-size="72" letter-spacing="-3">Better Search <tspan fill="url(#light)">2.0</tspan></text>
+      <text x="217" y="167" font-size="26" fill="#c2d7ea">Windows file search with a disk-backed index</text>
+    </g>
+  </g>
+</svg>

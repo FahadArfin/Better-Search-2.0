@@ -31,17 +31,34 @@ selector('view', view => {
   document.querySelector('figcaption').textContent = views[view][1]
 })
 
-selector('metric', metric => {
+let readings = []
+function showMemory(metric) {
   const resident = metric === 'working'
-  const values = resident ? [41.5, 838.5, 4.5] : [15.8, 872.7, 4.0]
-  document.querySelectorAll('.track b').forEach((bar, i) => {
-    bar.style.width = values[i] / 9 + '%'
-    bar.parentElement.previousElementSibling.querySelector('strong').textContent = values[i].toFixed(1) + ' MiB'
+  const fallback = resident ? [41.5, 838.5, 4.5] : [15.8, 872.7, 4.0]
+  document.querySelectorAll('#memory .track b').forEach((bar, i) => {
+    const data = readings.map(row => row[2 * i + (resident ? 1 : 2)] / 1048576).sort((a, b) => a - b)
+    const median = data.length ? (data[29] + data[30]) / 2 : fallback[i]
+    bar.style.width = median / 9 + '%'
+    bar.parentElement.previousElementSibling.querySelector('strong').textContent = median.toFixed(1) + ' MiB'
+    if (data.length) {
+      const range = bar.parentElement.querySelector('.range') || document.createElement('small')
+      range.className = 'range'
+      range.textContent = 'Range  ' + data[0].toFixed(2) + '–' + data.at(-1).toFixed(2) + ' MiB'
+      bar.parentElement.append(range)
+    }
   })
   document.querySelector('#note').textContent = resident
     ? 'Median resident memory, including shared pages. Scale 0–900 MiB.'
     : 'Median private committed memory, including pages that may be on disk. Scale 0–900 MiB.'
-})
+}
+selector('metric', showMemory)
+fetch('benchmarks/samples.csv').then(response => response.text()).then(text => {
+  const rows = text.trim().split(/\r?\n/).slice(1).map(line => line.replaceAll('"', '').split(',').map(Number))
+  if (rows.length === 60 && rows.every(row => row.length === 7 && row.every(Number.isFinite))) {
+    readings = rows
+    showMemory(document.querySelector('[data-metric][aria-pressed=true]').dataset.metric)
+  }
+}).catch(() => { /* The static medians remain available offline. */ })
 
 // The sampler emits a fixed schema of comma-free ASCII tokens and integer counters.
 async function loadTimings() {
