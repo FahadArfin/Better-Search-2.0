@@ -30,16 +30,17 @@ Both tools share the unencrypted file at %LOCALAPPDATA%\BetterSearch\files.sqlit
 
 ## Local measurements
 
-A Windows x64 release build walked the Windows directory and a Rust package source cache. It indexed 424,122 entries with 51 skips in 110 seconds. The database occupied 137 MiB. The CLI indexer reached a sampled peak working set of 13.7 MiB.
+An initial Rust 1.98.1 Windows x64 release build walked the Windows directory and a Rust package source cache. It indexed 424,122 entries with 51 skips in 110 seconds. The database occupied 137 MiB. The CLI indexer reached a sampled peak working set of 13.7 MiB.
 
 With this snapshot, a hidden desktop smoke test exercised search, next/previous pages and zero results. The app reported 1.4–3.0 ms per query for those cases, excluding the 120 ms typing delay and rendering. Peak working set was 15.3 MiB. These are warm local observations on a subset of one PC. Cold starts, short searches and multi-million-entry drives need separate testing.
 
 ## Build on Windows
 
-Install current stable Rust MSVC and Visual Studio C++ Build Tools. SQLite is bundled.
+Install rustup for Windows MSVC (this project pins Rust 1.101.0) and Visual Studio C++ Build Tools. SQLite is bundled.
 
 ~~~powershell
 cargo test --locked --release
 cargo build --locked --release
 .\target\release\better-search.exe
 ~~~
+
