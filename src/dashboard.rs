@@ -1,4 +1,6 @@
 use super::*;
+#[path = "ring.rs"]
+mod ring;
 use std::cell::{Cell, RefCell};
 use storage::{Folder, Node};
 use ui::{colors, fill, rect, size, text};
@@ -16,6 +18,7 @@ enum Jump {
     Inspect(u32, u64),
     Refresh,
     Mode,
+    Chart,
 }
 #[derive(Default)]
 pub struct Board {
@@ -27,6 +30,8 @@ pub struct Board {
     pub epoch: usize,
     cap: usize,
     logical: bool,
+    treemap: bool,
+    ring: ring::Ring,
     targets: Vec<(RECT, Jump)>,
     trail: Vec<(Option<i64>, usize)>,
     metric: usize,
@@ -38,6 +43,7 @@ impl Board {
     pub fn reset(&mut self) {
         self.targets.clear();
         self.icons = icons::Icons::default();
+        self.ring = ring::Ring::default();
         self.hover = None;
         self.focus = None;
         self.samples.clear();
@@ -86,6 +92,9 @@ impl Board {
         });
     }
     fn target(&self, pt: POINT) -> Option<Jump> {
+        if let Some(j) = self.ring.target(pt) {
+            return Some(j);
+        }
         self.targets
             .iter()
             .rev()
@@ -182,6 +191,11 @@ impl Board {
                     top.1.saturating_sub(24)
                 };
             }
+            Jump::Chart => {
+                self.treemap = !self.treemap;
+                self.ring.clear();
+                return None;
+            }
             Jump::Refresh => (),
             Jump::Mode => {
                 self.logical = !self.logical;
@@ -258,6 +272,7 @@ fn tiles(nodes: &[Node], r: RECT, first: usize, out: &mut Vec<(RECT, usize)>) {
 }
 unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
     let [_, card, ink, muted, accent, _, line, _] = colors();
+    b.ring.clear();
     let f = &b.folder;
     let hits = &mut b.targets;
     text(dc, rect(28, 62, 300, 44), "Storage explorer", ink, 25, true);
@@ -277,6 +292,13 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
             "Size: On disk  ⇄"
         },
         Jump::Mode,
+        hits,
+    );
+    link(
+        dc,
+        rect(x - 449, 68, 123, 32),
+        if b.treemap { "Donut chart" } else { "Treemap" },
+        Jump::Chart,
         hits,
     );
     if !b.error.is_empty() {
@@ -371,7 +393,13 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         });
     }
     blocks.retain(|n| n.bytes > 0);
-    tiles(&blocks, rect(37, 274, split - 58, y - 328), 0, &mut v);
+    let area = rect(37, 274, split - 58, y - 328);
+    if !blocks.is_empty() && !b.treemap {
+        b.ring
+            .draw(dc, area, f, &blocks, b.hover, b.trail.len() > 1);
+    } else {
+        tiles(&blocks, area, 0, &mut v);
+    }
     for (r, i) in v {
         let w = r.right - r.left - 3;
         let h = r.bottom - r.top - 3;
@@ -457,7 +485,11 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
         fill(
             dc,
             rect(split + 37, top + 29, (span as f64 * share) as i32, 2),
-            PALETTE[j % 10],
+            if b.treemap {
+                PALETTE[j % 10]
+            } else {
+                ring::color(j)
+            },
             0,
         );
         text(
@@ -468,7 +500,16 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
             14,
             false,
         );
-        fill(dc, rect(split + 18, top + 10, 10, 10), PALETTE[j % 10], 5);
+        fill(
+            dc,
+            rect(split + 18, top + 10, 10, 10),
+            if b.treemap {
+                PALETTE[j % 10]
+            } else {
+                ring::color(j)
+            },
+            5,
+        );
         text(
             dc,
             rect(split + 37, top, x - split - 233, 30),

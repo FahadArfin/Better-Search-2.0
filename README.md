@@ -2,7 +2,7 @@
 
 A native Windows file finder written in Rust. Search a disk-backed index, monitor NTFS changes and inspect results without keeping millions of names in the application heap.
 
-[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.0/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.0)
+[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.1/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.1)
 
 ![Graphite desktop with a sample directory](preview.png)
 
@@ -47,9 +47,9 @@ Regular filters are separated by spaces. Other options include max:500kb and sor
 
 ## Storage and processes
 
-**Storage** opens a combined drive map. Click a drive or a folder in the map or ranked list to drill down. Hover to match a block with its row, use Up to return and click a file to reveal it in Explorer. Switch between logical size and estimated on-disk allocation. Totals are per indexed path. Hard links, hidden files, exclusions and filesystem overhead can cause differences from the drive usage bars.
+**Storage** opens an interactive donut chart of all indexed drives. Hover a slice to see the name, size and share. Click the center to move up one level, or switch to Treemap for a rectangular view. Click a drive or a folder in the map or ranked list to drill down. Hover to match a block with its row, use Up to return and click a file to reveal it in Explorer. Switch between logical size and estimated on-disk allocation. Totals are per indexed path. Hard links, hidden files, exclusions and filesystem overhead can cause differences from the drive usage bars.
 
-**System** samples every two seconds while active. Click CPU, Memory or GPU to rank readable processes. Click a row to follow it across samples and click again to clear it. Memory is the process working set and may include shared pages. GPU figures use the busiest reported engine. Missing counters appear as dashes.
+**System** samples every two seconds while active. Click CPU, Memory or GPU to rank readable processes. Click a row to follow it across samples and click again to clear it. Memory is the process working set and may include shared pages. GPU figures use the busiest reported engine. Missing counters appear as dashes. Visible rows load small icons from local executables when available. The heat scale goes from amber to red at 2%, 10%, 25% and 50% for CPU or GPU utilization. Working set thresholds are 1%, 3%, 6% and 12% of physical RAM. Colors indicate usage, not temperature.
 
 ## One live NTFS index
 
