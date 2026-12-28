@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
 use better_search::*;
+mod actions;
 mod ui;
+use actions::{popup, selected};
 use std::sync::atomic::AtomicUsize;
 use std::{
     path::PathBuf,
@@ -40,6 +42,10 @@ unsafe fn input(h: HWND) -> String {
 const ACTION: u32 = WM_APP + 1;
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_HOTKEY => {
+            PostMessageW(h, ACTION, 19, 0);
+            0
+        }
         WM_CLOSE => {
             PostMessageW(h, ACTION, 99, 0);
             0
@@ -50,29 +56,29 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             0
         }
         WM_MEASUREITEM => {
-            (*(l as *mut MEASUREITEMSTRUCT)).itemHeight = 58;
+            (*(l as *mut MEASUREITEMSTRUCT)).itemHeight = 28;
             1
         }
         WM_DRAWITEM => {
             ui::draw(&*(l as *const DRAWITEMSTRUCT));
             1
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let dc = w as HDC;
-            SetTextColor(
-                dc,
-                if msg == WM_CTLCOLOREDIT {
-                    0x382314
-                } else {
-                    0x846f5d
-                },
-            );
-            SetBkColor(dc, 0xffffff);
-            GetStockObject(WHITE_BRUSH) as _
+            let [base, panel, fg, muted, _, _, _, _] = ui::colors();
+            let id = GetDlgCtrlID(l as HWND);
+            let bg = if id == 1 || id == 18 { panel } else { base };
+            SetTextColor(dc, ui::rgb(if id == 5 || id == 7 { muted } else { fg }));
+            SetBkColor(dc, ui::rgb(bg));
+            SetDCBrushColor(dc, ui::rgb(bg));
+            GetStockObject(DC_BRUSH) as _
         }
         WM_COMMAND => {
             let id = w & 65535;
-            if id == 8 && w >> 16 == LBN_DBLCLK as usize {
+            if id == 8 && w >> 16 == LBN_SELCHANGE as usize {
+                PostMessageW(h, ACTION, 40, 0);
+            } else if id == 8 && w >> 16 == LBN_DBLCLK as usize {
                 PostMessageW(h, ACTION, 6, 0);
             } else if l != 0
                 && ((id == 1 && w >> 16 == EN_CHANGE as usize)
@@ -87,7 +93,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             0
         }
         WM_GETMINMAXINFO => {
-            (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 950, y: 690 };
+            (*(l as *mut MINMAXINFO)).ptMinTrackSize = if ui::COMPACT.get() {
+                POINT { x: 760, y: 320 }
+            } else {
+                POINT { x: 970, y: 705 }
+            };
             0
         }
         _ => DefWindowProcW(h, msg, w, l),
@@ -110,10 +120,17 @@ enum Event {
     Progress(Stats),
     Done(Result<Stats, String>),
     Synced(Result<usize, String>),
+    Preview(usize, String),
     Rows(usize, Result<Vec<Hit>, String>, Duration),
 }
 unsafe fn run() -> anyhow::Result<()> {
     let db = database()?;
+    ui::THEME.set(
+        lines(&db, "theme")
+            .first()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+    );
     let instance = GetModuleHandleW(nil());
     InitCommonControls();
     let class = WNDCLASSW {
@@ -140,7 +157,8 @@ unsafe fn run() -> anyhow::Result<()> {
         nil(),
     );
     anyhow::ensure!(!h.is_null(), "Could not create window");
-    let font = CreateFontW(-17, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+    ui::HOT.set(RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) != 0);
+    let font = CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Consolas"));
     let child = |id: usize, kind, title: &str, style: u32| {
         let item = CreateWindowExW(
             0,
@@ -164,7 +182,7 @@ unsafe fn run() -> anyhow::Result<()> {
         edit,
         EM_SETCUEBANNER,
         1,
-        w!("Search names or try  ext:pdf  min:1mb…") as _,
+        w!("filename   ext:rs   ~typo   mft:name") as _,
     );
     SendMessageW(edit, EM_SETMARGINS, 3, 0x80008);
     let drives: Vec<PathBuf> = (b'A'..=b'Z')
@@ -174,11 +192,29 @@ unsafe fn run() -> anyhow::Result<()> {
         .collect();
 
     let button = |id, t: &str| child(id, w!("BUTTON"), t, WS_TABSTOP | BS_OWNERDRAW as u32);
-    let scan = button(2, "Index fixed drives");
+    let scan = button(2, "Index drives");
     let prev = button(3, "Previous");
     let next = button(4, "Next");
-    let reveal = button(6, "Show in Explorer");
-    let help = button(9, "Filter guide");
+    let reveal = button(6, "Reveal path");
+    let help = button(9, "Syntax");
+    let tools = button(13, "Tools / config");
+    let saved = button(14, "Saved searches");
+    let fav = button(15, "Favorites");
+    let preview_btn = button(16, "Preview  F3");
+    let dup = button(17, "Duplicates");
+    let pane = child(
+        18,
+        w!("EDIT"),
+        "",
+        WS_VSCROLL | WS_HSCROLL | ES_READONLY as u32 | ES_MULTILINE as u32 | ES_AUTOHSCROLL as u32,
+    );
+    ShowWindow(pane, SW_HIDE);
+    let mut inspecting = false;
+    let mut original = RECT::default();
+    let mut preview_seq = 0usize;
+    let (preview_tx, preview_rx) = mpsc::channel::<(usize, String)>();
+    let mut duplicate = None::<String>;
+    let float = button(19, "Compact");
     let nav: Vec<_> = NAV
         .iter()
         .enumerate()
@@ -215,28 +251,41 @@ unsafe fn run() -> anyhow::Result<()> {
         ("Largest first", "sort:size"),
         ("Name A–Z", "sort:name"),
     ];
-    SendMessageW(list, LB_SETITEMHEIGHT, 0, 58);
+    SendMessageW(list, LB_SETITEMHEIGHT, 0, 28);
     let summary = |s: Stats| {
         format!(
             "{} indexed    /    {} skipped    /    {}",
             s.entries,
             s.skipped,
             scope(&db).unwrap_or_else(|_| {
-                "Partial test index · choose Index fixed drives to expand".into()
+                "Partial test index · choose Index drives to expand".into()
             })
         )
     };
     label(
         info,
-        &stats(&db).map(summary).unwrap_or_else(|_| {
-            "Choose Index fixed drives to create your local filename index.".into()
-        }),
+        &stats(&db)
+            .map(summary)
+            .unwrap_or_else(|_| "Choose Index drives to create your local filename index.".into()),
     );
     ShowWindow(hint, SW_HIDE);
     ShowWindow(h, SW_SHOW);
     SetFocus(edit);
     SetTimer(h, 1, 250, None);
     let (send, rx) = mpsc::channel();
+    let preview_result = send.clone();
+    thread::spawn(move || {
+        while let Ok(mut work) = preview_rx.recv() {
+            while let Ok(new) = preview_rx.try_recv() {
+                work = new;
+            }
+            let data = preview(std::path::Path::new(&work.1)).unwrap_or_else(|e| e.to_string());
+            if preview_result.send(Event::Preview(work.0, data)).is_err() {
+                break;
+            }
+        }
+    });
+
     let (request, queries) = mpsc::channel::<(usize, String, usize)>();
     let out = send.clone();
     let latest = Arc::new(AtomicUsize::new(0));
@@ -249,8 +298,17 @@ unsafe fn run() -> anyhow::Result<()> {
                 job = new;
             }
             let start = Instant::now();
-            let result = query(&path, &job.1, job.2, Some((current.clone(), job.0)))
-                .map_err(|e| e.to_string());
+            let result = if let Some(p) = job.1.strip_prefix(char::from(1)) {
+                duplicates(
+                    &path,
+                    std::path::Path::new(p),
+                    job.2,
+                    Some((current.clone(), job.0)),
+                )
+            } else {
+                query(&path, &job.1, job.2, Some((current.clone(), job.0)))
+            }
+            .map_err(|e| e.to_string());
             if out
                 .send(Event::Rows(job.0, result, start.elapsed()))
                 .is_err()
@@ -286,25 +344,154 @@ unsafe fn run() -> anyhow::Result<()> {
                     let mut r = RECT::default();
                     GetClientRect(h, &mut r);
                     let (x, y) = (r.right, r.bottom);
+
+                    let l = ui::left();
+                    let ph = if inspecting { (y / 3).min(175) } else { 0 };
                     for (ctrl, a, b, width, height) in [
-                        (edit, 282, 37, x - 470, 28),
-                        (help, x - 149, 29, 123, 40),
-                        (info, 238, 88, x - 400, 26),
-                        (sort, x - 149, 84, 123, 34),
-                        (list, 232, 159, x - 250, y - 226),
-                        (hint, 252, 198, x - 290, 34),
-                        (status, 236, y - 44, x - 635, 28),
-                        (reveal, x - 389, y - 51, 162, 38),
-                        (prev, x - 216, y - 51, 101, 38),
-                        (next, x - 105, y - 51, 80, 38),
-                        (scan, 14, y - 86, 182, 44),
+                        (edit, l + 40, 18, x - l - 307, 23),
+                        (help, x - 244, 10, 77, 36),
+                        (float, x - 160, 10, 148, 36),
+                        (info, l + 16, 55, x - l - 150, 24),
+                        (sort, x - 130, 50, 118, 28),
+                        (list, l + 8, 110, x - l - 16, y - 158 - ph),
+                        (pane, l + 10, y - 46 - ph, x - l - 20, ph),
+                        (hint, l + 18, 119, x - l - 65, 26),
+                        (status, l + 14, y - 32, x - l - 365, 23),
+                        (reveal, x - 325, y - 39, 156, 32),
+                        (prev, x - 162, y - 39, 89, 32),
+                        (next, x - 66, y - 39, 58, 32),
+                        (tools, 6, 473, 158, 32),
+                        (saved, 6, 403, 158, 32),
+                        (fav, 6, 438, 158, 32),
+                        (scan, 6, y - 53, 158, 37),
+                        (preview_btn, 6, 508, 158, 32),
+                        (dup, 6, 543, 158, 32),
                     ] {
                         MoveWindow(ctrl, a, b, width, height, 1);
                     }
                     for (i, n) in nav.iter().enumerate() {
-                        MoveWindow(*n, 14, 118 + i as i32 * 44, 182, 40, 1);
+                        MoveWindow(*n, 6, 82 + i as i32 * 32, 158, 31, 1);
                     }
+                    for n in nav
+                        .iter()
+                        .chain([&tools, &saved, &fav, &scan, &preview_btn, &dup])
+                    {
+                        ShowWindow(*n, if l > 0 { SW_SHOW } else { SW_HIDE });
+                    }
+                    label(float, if l > 0 { "Compact" } else { "Expand" });
                     InvalidateRect(h, nil(), 1);
+                }
+                19 => {
+                    actions::toggle_float(h, edit, &mut original);
+                }
+                13 => {
+                    let items = [
+                        "Graphite theme",
+                        "Light theme",
+                        "Terminal theme",
+                        "",
+                        "Cache  1 MiB",
+                        "Cache  2 MiB",
+                        "Cache  4 MiB",
+                        "Cache  8 MiB",
+                        "",
+                        "Excluded folders",
+                        "Search MFT snapshot",
+                        "Fuzzy search",
+                        "Toggle rebuild compression",
+                    ]
+                    .map(String::from);
+                    let cmd = popup(h, tools, &items);
+                    match cmd {
+                        1..=3 => {
+                            ui::THEME.set(cmd - 1);
+                            let _ = save_lines(&db, "theme", &[(cmd - 1).to_string()]);
+                            RedrawWindow(
+                                h,
+                                nil(),
+                                nil(),
+                                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE,
+                            );
+                        }
+                        5..=8 => {
+                            let n = 1 << (cmd - 5);
+                            if save_lines(&db, "cache", &[n.to_string()]).is_ok() {
+                                label(status, &format!("Read cache: {n} MiB"));
+                            }
+                        }
+                        10 => {
+                            PostMessageW(h, ACTION, 30, 0);
+                        }
+                        11 => {
+                            PostMessageW(h, ACTION, 20, 0);
+                            label(edit, "mft:");
+                            SetFocus(edit);
+                            SendMessageW(edit, EM_SETSEL, 4, 4);
+                        }
+                        12 => {
+                            label(edit, "~");
+                            SetFocus(edit);
+                            SendMessageW(edit, EM_SETSEL, 1, 1);
+                        }
+                        13 => {
+                            let v = if lines(&db, "compression")
+                                .first()
+                                .is_some_and(|v| v == "off")
+                            {
+                                "on"
+                            } else {
+                                "off"
+                            };
+                            if save_lines(&db, "compression", &[v.into()]).is_ok() {
+                                label(status, &format!("Next build compression: {v}"));
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                14 | 15 | 30 => {
+                    let (key, anchor) = match msg.wParam {
+                        14 => ("saved", saved),
+                        15 => ("favorites", fav),
+                        _ => ("exclude", tools),
+                    };
+                    let note = actions::library(h, anchor, &db, key, edit, list)
+                        .unwrap_or_else(|e| e.to_string());
+                    if !note.is_empty() {
+                        label(status, &note);
+                    }
+                }
+                16 | 40 => {
+                    if msg.wParam == 16 {
+                        inspecting = !inspecting;
+                        ShowWindow(pane, if inspecting { SW_SHOW } else { SW_HIDE });
+                        PostMessageW(h, ACTION, 10, 0);
+                    }
+                    preview_seq += 1;
+                    if inspecting {
+                        label(pane, "Select a local file to preview the first 8 KiB.");
+                        if let Some(p) = selected(list) {
+                            let _ = preview_tx.send((preview_seq, p));
+                        }
+                    }
+                }
+                17 => {
+                    if let Some(p) = selected(list) {
+                        if MessageBoxW(
+                            h,
+                            w!(
+                                "Compare the selected file with same-size local files across the index? This reads file contents. Nothing is deleted."
+                            ),
+                            w!("Find identical files"),
+                            MB_OKCANCEL,
+                        ) == IDOK
+                        {
+                            duplicate = Some(p);
+                            PostMessageW(h, ACTION, 41, 0);
+                        }
+                    } else {
+                        label(status, "Select a file first");
+                    }
                 }
                 12 => {
                     mode = (mode + 1) % sorts.len();
@@ -323,13 +510,16 @@ unsafe fn run() -> anyhow::Result<()> {
                     MessageBoxW(
                         h,
                         w!(
-                            "Combine a name with filters separated by spaces.\n\next:pdf,docx    •    type:folder    •    drive:E\npath:downloads    •    days:7    •    min:5mb    •    max:2gb\nsort:new    •    sort:name    •    sort:size\n\nExample    invoice ext:pdf days:90\n\nCtrl+F focuses search. Esc clears it. Enter shows the item. Ctrl+C copies a selected path.\nSorting broad results can take longer."
+                            "Prefix ~ for one typo. Use mft:name for snapshot lookup.\nCtrl+Alt+Space switches to compact mode. F3 previews.\nCtrl+D saves a search. Ctrl+B pins a result.\n\next:pdf,docx    •    type:folder    •    drive:E\npath:downloads    •    days:7    •    min:5mb    •    max:2gb\nsort:new    •    sort:name    •    sort:size\n\nExample    invoice ext:pdf days:90\n\nCtrl+F focuses search. Esc clears it. Enter shows the item. Ctrl+C copies a selected path.\nSorting broad results can take longer."
                         ),
                         w!("Filter guide"),
                         MB_OK,
                     );
                 }
-                1 | 3 | 4 => {
+                1 | 3 | 4 | 41 => {
+                    if msg.wParam == 1 {
+                        duplicate = None;
+                    }
                     offset = match msg.wParam {
                         3 => offset.saturating_sub(PAGE),
                         4 => offset + PAGE,
@@ -365,12 +555,8 @@ unsafe fn run() -> anyhow::Result<()> {
                             .collect::<Vec<_>>()
                             .join(", ")
                     );
-                    if MessageBoxW(
-                        h,
-                        wide(&question).as_ptr(),
-                        w!("Index fixed drives"),
-                        MB_OKCANCEL,
-                    ) != IDOK
+                    if MessageBoxW(h, wide(&question).as_ptr(), w!("Index drives"), MB_OKCANCEL)
+                        != IDOK
                     {
                         continue;
                     }
@@ -426,24 +612,34 @@ unsafe fn run() -> anyhow::Result<()> {
             if due.is_some_and(|t| Instant::now() >= t) {
                 due = None;
                 KillTimer(h, 2);
-                if db.exists() {
-                    label(status, "Searching…");
+                if db.exists() || input(edit).starts_with("mft:") {
+                    label(
+                        status,
+                        if duplicate.is_some() {
+                            "Comparing contents..."
+                        } else {
+                            "Searching..."
+                        },
+                    );
                     request.send((
                         generation,
-                        format!(
-                            "{} {} {}",
-                            input(edit),
-                            NAV[ACTIVE.get() - 20].1,
-                            sorts[mode].1
-                        ),
+                        if let Some(p) = &duplicate {
+                            format!("{}{}", char::from(1), p)
+                        } else if input(edit).starts_with("mft:") {
+                            input(edit)
+                        } else {
+                            format!(
+                                "{} {} {}",
+                                input(edit),
+                                NAV[ACTIVE.get() - 20].1,
+                                sorts[mode].1
+                            )
+                        },
                         offset,
                     ))?;
                 } else {
                     label(status, "No index yet");
-                    label(
-                        hint,
-                        "Start by selecting Index fixed drives in the sidebar.",
-                    );
+                    label(hint, "Start by selecting Index drives in the sidebar.");
                     ShowWindow(hint, SW_SHOW);
                     EnableWindow(prev, 0);
                     EnableWindow(next, 0);
@@ -451,6 +647,7 @@ unsafe fn run() -> anyhow::Result<()> {
             }
             for event in rx.try_iter() {
                 match event {
+                    Event::Preview(seq, data) if seq == preview_seq => label(pane, &data),
                     Event::Synced(result) => {
                         syncing = false;
                         poll = Instant::now() + Duration::from_secs(5);
@@ -461,6 +658,8 @@ unsafe fn run() -> anyhow::Result<()> {
                                         label(info, &format!("Live   •   {}", summary(s)));
                                     }
                                     if n > 0
+                                        && duplicate.is_none()
+                                        && !input(edit).starts_with("mft:")
                                         && !pending
                                         && offset == 0
                                         && mode == 0
@@ -484,7 +683,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     ),
                     Event::Done(res) => {
                         cancel = None;
-                        label(scan, "Index fixed drives");
+                        label(scan, "Index drives");
                         if closing {
                             PostQuitMessage(0);
                         }
@@ -508,7 +707,11 @@ unsafe fn run() -> anyhow::Result<()> {
                                             && a.folder == b.folder
                                     })
                             });
-                            if same && !found.is_empty() && last == [offset, ACTIVE.get(), mode] {
+                            if duplicate.is_none()
+                                && same
+                                && !found.is_empty()
+                                && last == [offset, ACTIVE.get(), mode]
+                            {
                                 label(
                                     status,
                                     &format!(
@@ -567,6 +770,18 @@ unsafe fn run() -> anyhow::Result<()> {
                         }
                         SendMessageW(list, WM_SETREDRAW, 1, 0);
                         InvalidateRect(list, nil(), 1);
+                        if inspecting {
+                            PostMessageW(h, ACTION, 40, 0);
+                        }
+                        if duplicate.is_some() {
+                            label(
+                                status,
+                                &format!(
+                                    "Identical files: {} on page",
+                                    HITS.with_borrow(|v| v.len())
+                                ),
+                            );
+                        }
                     }
                     _ => (),
                 }
@@ -580,7 +795,37 @@ unsafe fn run() -> anyhow::Result<()> {
                     SendMessageW(edit, EM_SETSEL, 0, -1);
                     continue;
                 }
+                VK_F3 => {
+                    PostMessageW(h, ACTION, 16, 0);
+                    continue;
+                }
+                66 | 68 if GetKeyState(VK_CONTROL as i32) < 0 => {
+                    let (key, val) = if msg.wParam == 66 {
+                        ("favorites", selected(list).unwrap_or_default())
+                    } else {
+                        (
+                            "saved",
+                            format!("{} {}", input(edit), NAV[ACTIVE.get() - 20].1)
+                                .trim()
+                                .into(),
+                        )
+                    };
+                    label(
+                        status,
+                        match toggle(&db, key, &val) {
+                            Ok(true) => "Saved",
+                            Ok(false) => "Removed",
+                            Err(_) => "Select a result or enter a search",
+                        },
+                    );
+                    continue;
+                }
                 VK_ESCAPE => {
+                    if ui::COMPACT.get() {
+                        PostMessageW(h, ACTION, 19, 0);
+                        continue;
+                    }
+                    PostMessageW(h, ACTION, 1, 0);
                     SetFocus(edit);
                     label(edit, "");
                     continue;
@@ -630,6 +875,7 @@ unsafe fn run() -> anyhow::Result<()> {
             DispatchMessageW(&msg);
         }
     }
+    UnregisterHotKey(h, 1);
     DestroyWindow(h);
     DeleteObject(font);
     Ok(())

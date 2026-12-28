@@ -15,12 +15,29 @@ pub const NAV: [(&str, &str, &str); 9] = [
     ("Code", "type:code", ""),
     ("Archives", "type:archive", ""),
 ];
-const NAVY: u32 = 0x142338;
-const MUTED: u32 = 0x5d6f84;
-const WHITE: u32 = 0xffffff;
-const BLUE: u32 = 0x245bda;
-const MINT: u32 = 0x5be4c2;
-fn rgb(c: u32) -> u32 {
+
+thread_local! {
+ pub static COMPACT:Cell<bool>=const{Cell::new(false)};
+ pub static THEME:Cell<usize>=const{Cell::new(0)};
+ pub static HOT:Cell<bool>=const{Cell::new(false)};
+}
+pub fn left() -> i32 {
+    if COMPACT.get() { 0 } else { 172 }
+}
+pub fn colors() -> [u32; 8] {
+    match THEME.get() {
+        1 => [
+            0xfafafa, 0xe8ecf0, 0x18212c, 0x526273, 0x1451b5, 0xcfe0fc, 0xd5dce3, 0xffffff,
+        ],
+        2 => [
+            0x07150f, 0x0e2118, 0xbddfcf, 0x81ac98, 0x78ecad, 0x173c2a, 0x233d32, 0x07150f,
+        ],
+        _ => [
+            0x121416, 0x1b1e22, 0xe0e3e7, 0x9ca6b1, 0xf3b84d, 0x393021, 0x2c3035, 0x090a0c,
+        ],
+    }
+}
+pub fn rgb(c: u32) -> u32 {
     c.swap_bytes() >> 8
 }
 fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
@@ -46,7 +63,7 @@ unsafe fn fill(dc: HDC, r: RECT, color: u32, radius: i32) {
 }
 unsafe fn text(dc: HDC, mut r: RECT, t: &str, color: u32, sz: i32, bold: bool) {
     let face = if sz < 0 {
-        w!("Segoe MDL2 Assets")
+        w!("Consolas")
     } else {
         w!("Segoe UI")
     };
@@ -79,6 +96,7 @@ unsafe fn text(dc: HDC, mut r: RECT, t: &str, color: u32, sz: i32, bold: bool) {
     SelectObject(dc, old);
     DeleteObject(f);
 }
+
 pub unsafe fn paint(h: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let dc = BeginPaint(h, &mut ps);
@@ -86,28 +104,57 @@ pub unsafe fn paint(h: HWND) {
     GetClientRect(h, &mut r);
     let x = r.right;
     let y = r.bottom;
-    fill(dc, r, WHITE, 0);
-    fill(dc, rect(0, 0, 210, y), NAVY, 0);
-    fill(dc, rect(19, 24, 35, 35), MINT, 13);
-    text(dc, rect(27, 24, 26, 35), "", NAVY, -19, false);
-    text(dc, rect(64, 22, 145, 38), "Better Search", WHITE, 20, true);
-    text(dc, rect(26, 85, 155, 24), "LIBRARY", 0x91a7c2, 13, true);
-    text(dc, rect(26, y - 120, 155, 23), "INDEX", 0x91a7c2, 13, true);
-    fill(dc, rect(236, 22, x - 400, 54), 0xc9d6e7, 18);
-    fill(dc, rect(237, 23, x - 402, 52), WHITE, 17);
-    text(dc, rect(254, 22, 32, 54), "", BLUE, -20, false);
-    fill(dc, rect(210, 125, x - 210, 34), 0xf2f6fb, 0);
-    text(
-        dc,
-        rect(241, 125, 200, 34),
-        "NAME  /  LOCATION",
-        MUTED,
-        12,
-        true,
-    );
-    text(dc, rect(x - 263, 125, 86, 34), "SIZE", MUTED, 12, true);
-    text(dc, rect(x - 157, 125, 135, 34), "MODIFIED", MUTED, 12, true);
-    fill(dc, rect(210, y - 65, x - 210, 1), 0xdfe6ef, 0);
+    let [base, panel, fg, muted, accent, _, line, _] = colors();
+    let l = left();
+    fill(dc, r, base, 0);
+    if l > 0 {
+        fill(dc, rect(0, 0, l, y), panel, 0);
+        fill(dc, rect(0, 0, 4, 50), accent, 0);
+        text(dc, rect(15, 0, 155, 50), "BETTER SEARCH", fg, -18, true);
+        text(
+            dc,
+            rect(16, 53, 149, 26),
+            "01  /  FILE TYPE",
+            muted,
+            -13,
+            true,
+        );
+        text(
+            dc,
+            rect(16, 375, 149, 26),
+            "02  /  WORKSPACE",
+            muted,
+            -13,
+            true,
+        );
+        text(
+            dc,
+            rect(16, y - 84, 150, 25),
+            if HOT.get() {
+                "CTRL+ALT+SPACE"
+            } else {
+                "HOTKEY BUSY"
+            },
+            muted,
+            -13,
+            false,
+        );
+        fill(dc, rect(l - 1, 0, 1, y), line, 0);
+    }
+    fill(dc, rect(l + 12, 10, x - l - 269, 36), panel, 0);
+    fill(dc, rect(l + 12, 44, x - l - 269, 2), accent, 0);
+    text(dc, rect(l + 22, 10, 26, 34), ">", accent, -20, true);
+    fill(dc, rect(l, 83, x - l, 27), panel, 0);
+    let col = (x - l - 255) * 42 / 100;
+    for (a, t) in [
+        (l + 20, "NAME"),
+        (l + col + 12, "DIRECTORY"),
+        (x - 243, "SIZE"),
+        (x - 144, "MODIFIED"),
+    ] {
+        text(dc, rect(a, 83, 118, 27), t, muted, -13, true);
+    }
+    fill(dc, rect(l, y - 46, x - l, 1), line, 0);
     EndPaint(h, &ps);
 }
 fn size(n: i64) -> String {
@@ -131,6 +178,7 @@ unsafe fn date(ts: i64) -> String {
     FileTimeToSystemTime(&local, &mut t);
     format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
 }
+
 pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
     let dc = d.hDC;
     let r = d.rcItem;
@@ -139,94 +187,101 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
     let ht = r.bottom - y;
     let id = d.CtlID as usize;
     let pressed = d.itemState & ODS_SELECTED != 0;
+    let [base, panel, fg, muted, accent, selected, line, inverse] = colors();
     if id == 8 {
-        fill(dc, r, if pressed { 0xe8f1ff } else { WHITE }, 0);
+        fill(dc, r, if pressed { selected } else { base }, 0);
         HITS.with_borrow(|hits| {
             if let Some(hit) = hits.get(d.itemID as usize) {
                 let (dir, name) = hit.path.rsplit_once('\\').unwrap_or(("", &hit.path));
-                let ext = name
-                    .rsplit_once('.')
-                    .map(|v| v.1.to_lowercase())
-                    .unwrap_or_default();
-                let (glyph, fg, bg) = if hit.folder {
-                    ("", 0xac6b05, 0xfff3d7)
+                let col = (x - 230) * 42 / 100;
+                if pressed {
+                    fill(dc, rect(0, y, 3, ht), accent, 0);
+                }
+                let title = if hit.folder {
+                    format!("{name}\\")
                 } else {
-                    match ext.as_str() {
-                        "png" | "gif" | "jpg" | "webp" | "svg" | "jpeg" => {
-                            ("", 0x8552cb, 0xf2eafa)
-                        }
-                        "mp3" | "wav" | "mp4" | "mkv" => ("", 0xc7516a, 0xffeaf0),
-                        "rs" | "js" | "py" | "ts" | "cpp" | "html" => ("", 0x087a74, 0xdaf6f0),
-                        _ => ("", BLUE, 0xeaf1ff),
-                    }
+                    name.to_owned()
                 };
-                fill(dc, rect(6, y + 12, 34, 34), bg, 12);
-                text(dc, rect(14, y, 25, ht), glyph, fg, -18, false);
-                text(dc, rect(54, y + 5, x - 330, 24), name, NAVY, 16, true);
-                text(dc, rect(54, y + 28, x - 330, 23), dir, MUTED, 14, false);
+                text(
+                    dc,
+                    rect(12, y, col - 16, ht),
+                    &title,
+                    if hit.folder { accent } else { fg },
+                    15,
+                    hit.folder,
+                );
+                text(
+                    dc,
+                    rect(col + 4, y, x - col - 233, ht),
+                    dir,
+                    muted,
+                    -13,
+                    false,
+                );
                 let sz = if hit.folder {
-                    "Folder".into()
+                    "<DIR>".into()
+                } else if hit.bytes < 0 {
+                    "-".into()
                 } else {
                     size(hit.bytes)
                 };
-                text(dc, rect(x - 229, y, 100, ht), &sz, MUTED, 14, false);
-                text(
-                    dc,
-                    rect(x - 123, y, 118, ht),
-                    &date(hit.modified),
-                    MUTED,
-                    14,
-                    false,
-                );
-                fill(dc, rect(5, y + ht - 1, x - 10, 1), 0xeaf0f6, 0);
+                text(dc, rect(x - 218, y, 93, ht), &sz, muted, -13, false);
+                let stamp = if hit.bytes < 0 {
+                    "MFT".to_string()
+                } else {
+                    date(hit.modified)
+                };
+                text(dc, rect(x - 119, y, 117, ht), &stamp, muted, -13, false);
+                fill(dc, rect(0, y + ht - 1, x, 1), line, 0);
             }
         });
         return;
     }
     let nav = (20..29).contains(&id);
     let active = nav && ACTIVE.get() == id;
-    let side = nav || id == 2;
-    fill(dc, r, if side { NAVY } else { WHITE }, 0);
-    let hot = d.itemState & (ODS_HOTLIGHT | ODS_FOCUS) != 0;
-    let bg = if pressed {
-        0x3367bc
-    } else if active {
-        0x274465
-    } else if id == 2 {
-        MINT
-    } else if nav {
-        if hot { 0x213951 } else { NAVY }
-    } else if id == 6 {
-        BLUE
-    } else if hot {
-        0xe1eaf8
+    let focus = d.itemState & (ODS_HOTLIGHT | ODS_FOCUS) != 0;
+    let bg = if pressed || id == 6 {
+        accent
+    } else if active || focus {
+        selected
     } else {
-        0xf0f4fa
+        panel
     };
-    let fg = if d.itemState & ODS_DISABLED != 0 {
-        0xa3b0c2
+    let ink = if d.itemState & ODS_DISABLED != 0 {
+        line
     } else if pressed || id == 6 {
-        WHITE
+        inverse
     } else if active {
-        MINT
-    } else if nav {
-        0xd7e2f2
+        accent
     } else {
-        NAVY
+        fg
     };
-    fill(dc, r, bg, 14);
+    fill(dc, r, bg, 0);
+    if active {
+        fill(dc, rect(0, 0, 3, ht), accent, 0);
+    }
     if nav {
-        let (title, _, icon) = NAV[id - 20];
-        text(dc, rect(15, 0, 26, ht), icon, fg, -17, false);
-        text(dc, rect(46, 0, x - 49, ht), title, fg, 16, active);
+        text(
+            dc,
+            rect(15, 0, 29, ht),
+            &format!("{:02}", id - 20),
+            if active { accent } else { muted },
+            -12,
+            false,
+        );
+        text(dc, rect(46, 0, x - 46, ht), NAV[id - 20].0, ink, 15, active);
     } else {
         let title = input(d.hwndItem);
-        let left = match id {
-            2 => 21,
-            6 => 17,
-            3 | 4 => 15,
-            _ => 16,
-        };
-        text(dc, rect(left, 0, x - left, ht), &title, fg, 15, true);
+        text(
+            dc,
+            rect(11, 0, x - 13, ht),
+            &title,
+            ink,
+            -14,
+            id == 6 || id == 2,
+        );
+    }
+    if focus {
+        fill(dc, rect(0, ht - 1, x, 1), accent, 0);
     }
 }
