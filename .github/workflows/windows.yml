@@ -2,18 +2,29 @@ name: Windows
 on: [push, pull_request]
 permissions:
   contents: read
+env:
+  # Change only after onboarding. See .github/SIGNPATH.md.
+  SIGNING_MODE: unsigned-preview
 jobs:
   verify:
     runs-on: windows-latest
     outputs:
       version: ${{ steps.package.outputs.version }}
+      artifact: ${{ steps.unsigned.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - run: rustc --version --verbose
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --release
       - run: cargo build --locked --release
+      - name: Check Windows product metadata
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          ./.github/verify-windows.ps1 -Directory target/release -Version $version
       - name: Prepare an unpublished version
         id: package
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'FahadArfin/Better-Search-2.0'
@@ -27,20 +38,79 @@ jobs:
           if ($tag) { Write-Host "v$version is already tagged"; exit 0 }
           New-Item -ItemType Directory -Path dist | Out-Null
           Copy-Item target/release/better-search.exe,target/release/bs.exe dist
-          Get-ChildItem dist/*.exe | ForEach-Object {
-            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
-          } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
           "version=$version" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: unsigned
         if: steps.package.outputs.version != ''
         with:
-          name: windows-x64
+          name: unsigned-windows-x64
           path: dist/
           if-no-files-found: error
           retention-days: 3
 
-  publish:
+  finalize:
     needs: verify
+    if: needs.verify.outputs.version != ''
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Retrieve unsigned preview
+        if: env.SIGNING_MODE == 'unsigned-preview'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unsigned-windows-x64
+          path: final
+      - name: Check signing configuration
+        if: env.SIGNING_MODE == 'signpath'
+        shell: pwsh
+        env:
+          ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          PROJECT: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          CONFIG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          PUBLISHER: ${{ vars.SIGNPATH_PUBLISHER_SUBJECT }}
+        run: |
+          if (!$env:ORG -or !$env:PROJECT -or !$env:POLICY -or !$env:CONFIG -or !$env:PUBLISHER) {
+            throw 'Incomplete SignPath configuration'
+          }
+      - name: Request signing and wait for manual approval
+        if: env.SIGNING_MODE == 'signpath'
+        uses: SignPath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ needs.verify.outputs.artifact }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: final
+      - name: Validate final files and generate checksums
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          PUBLISHER: ${{ vars.SIGNPATH_PUBLISHER_SUBJECT }}
+        run: |
+          $hashes = ./.github/verify-windows.ps1 -Directory final -Version $env:VERSION -Mode $env:SIGNING_MODE -Publisher $env:PUBLISHER
+          $hashes | Set-Content final/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-x64
+          path: |
+            final/better-search.exe
+            final/bs.exe
+            final/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [verify, finalize]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.verify.outputs.version != ''
     runs-on: windows-latest
     permissions:
@@ -57,6 +127,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          $notes = 'Portable Windows x64 preview, unsigned. Download better-search.exe to get started. From v0.4.2 onward, use Update above Settings for future desktop releases. The CLI is optional.'
+          $status = if ($env:SIGNING_MODE -eq 'signpath') {
+            'Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).'
+          } else { 'Unsigned preview.' }
+          $notes = @"
+          Search local filenames, preview files and inspect storage and system activity on Windows x64. $status
+
+          Download better-search.exe for the portable desktop. The bs.exe CLI is optional.
+
+          [Code signing policy](https://github.com/$env:GITHUB_REPOSITORY/blob/main/CODE_SIGNING.md) | [Privacy policy](https://github.com/$env:GITHUB_REPOSITORY/blob/main/PRIVACY.md) | [MIT license](https://github.com/$env:GITHUB_REPOSITORY/blob/main/LICENSE)
+          "@
           gh release create "v$env:VERSION" dist/better-search.exe dist/bs.exe dist/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Better Search $env:VERSION for Windows" --prerelease --notes $notes --generate-notes
 

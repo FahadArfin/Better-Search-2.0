@@ -1,4 +1,18 @@
 fn main() {
+    println!("cargo:rerun-if-changed=version.rc.in");
+    let version = env!("CARGO_PKG_VERSION");
+    for binary in ["better-search", "bs"] {
+        let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
+            .join(format!("{binary}-version.rc"));
+        let resource = include_str!("version.rc.in")
+            .replace("@NUMERIC@", &version.replace('.', ","))
+            .replace("@VERSION@", version)
+            .replace("@BINARY@", binary);
+        std::fs::write(&path, resource).unwrap();
+        embed_resource::compile_for(path, [binary], embed_resource::NONE)
+            .manifest_required()
+            .unwrap();
+    }
     println!("cargo:rerun-if-changed=better-search.rc");
     println!("cargo:rerun-if-changed=assets/better-search.ico");
     println!("cargo:rerun-if-changed=video.manifest");

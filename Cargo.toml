@@ -1,7 +1,8 @@
 [package]
 name = "better-search"
-version = "0.4.18"
+version = "0.4.19"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 zip = {version="4.6",default-features=false,features=["deflate-flate2-zlib-rs"]}
