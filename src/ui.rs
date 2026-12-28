@@ -17,6 +17,7 @@ pub const NAV: [(&str, &str, &str); 9] = [
 ];
 
 thread_local! {
+ static FADE:Cell<Option<(usize,Instant)>>=const{Cell::new(None)};
  pub static COMPACT:Cell<bool>=const{Cell::new(false)};
  pub static THEME:Cell<usize>=const{Cell::new(0)};
  pub static LIST:Cell<HWND>=const{Cell::new(nil())};
@@ -24,8 +25,100 @@ thread_local! {
  pub static DRIVE:Cell<usize>=const{Cell::new(60)};
  pub static HOT:Cell<bool>=const{Cell::new(false)};
 }
+pub unsafe fn start_tab_fade(h: HWND, from: usize) {
+    let mut enabled = 0i32;
+    SystemParametersInfoW(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        (&mut enabled as *mut i32).cast(),
+        0,
+    );
+    FADE.set(None);
+    if enabled != 0 && SetTimer(h, 5, 16, None) != 0 {
+        FADE.set(Some((from, Instant::now())));
+    }
+}
+pub unsafe fn tick_tab_fade(h: HWND, tabs: &[HWND]) {
+    if FADE
+        .get()
+        .is_none_or(|(_, t)| t.elapsed().as_millis() >= 125)
+    {
+        FADE.set(None);
+        KillTimer(h, 5);
+    }
+    for &tab in tabs {
+        InvalidateRect(tab, nil(), 0);
+    }
+}
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let channel = |shift: u32| {
+        let x = ((a >> shift) & 255) as f32;
+        let y = ((b >> shift) & 255) as f32;
+        ((x + (y - x) * t).round() as u32) << shift
+    };
+    channel(0) | channel(8) | channel(16)
+}
 pub fn left() -> i32 {
     if COMPACT.get() { 0 } else { 188 }
+}
+pub fn field_left() -> i32 {
+    if COMPACT.get() { 56 } else { left() + 16 }
+}
+
+// Keep visibility and geometry in a single window-manager transaction.
+#[derive(Default)]
+pub struct Layout(Vec<(HWND, RECT, bool)>);
+impl Layout {
+    pub fn place(&mut self, ctl: HWND, x: i32, y: i32, w: i32, h: i32, visible: bool) {
+        self.0.push((ctl, rect(x, y, w.max(1), h.max(1)), visible));
+    }
+    pub unsafe fn apply(self) {
+        let mut batch = BeginDeferWindowPos(self.0.len() as i32);
+        for &(ctl, r, visible) in &self.0 {
+            if batch.is_null() {
+                break;
+            }
+            let flags = SWP_NOACTIVATE
+                | SWP_NOZORDER
+                | SWP_NOREDRAW
+                | SWP_NOCOPYBITS
+                | if visible {
+                    SWP_SHOWWINDOW
+                } else {
+                    SWP_HIDEWINDOW
+                };
+            batch = DeferWindowPos(
+                batch,
+                ctl,
+                nil(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                flags,
+            );
+        }
+        if batch.is_null() || EndDeferWindowPos(batch) == 0 {
+            for (ctl, r, visible) in self.0 {
+                SetWindowPos(
+                    ctl,
+                    nil(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOACTIVATE
+                        | SWP_NOZORDER
+                        | SWP_NOREDRAW
+                        | if visible {
+                            SWP_SHOWWINDOW
+                        } else {
+                            SWP_HIDEWINDOW
+                        },
+                );
+            }
+        }
+    }
 }
 pub fn colors() -> [u32; 8] {
     match THEME.get() {
@@ -162,12 +255,17 @@ unsafe fn surface(dc: HDC, x: i32, y: i32) {
     let w = x - l - 32 - pw;
     fill(
         dc,
-        rect(l + 16, 16, x - l - 32, 44),
+        rect(field_left(), 16, x - field_left() - 16, 44),
         if THEME.get() == 2 { line } else { 0x75828d },
         7,
     );
-    fill(dc, rect(l + 17, 17, x - l - 34, 42), panel, 6);
-    icon(dc, rect(l + 31, 16, 24, 44), "\u{e721}", muted);
+    fill(
+        dc,
+        rect(field_left() + 1, 17, x - field_left() - 18, 42),
+        panel,
+        6,
+    );
+    icon(dc, rect(field_left() + 15, 16, 24, 44), "\u{e721}", muted);
     fill(dc, rect(l + 16, 110, w, 34), panel, 0);
     let mut bounds = RECT::default();
     GetClientRect(LIST.get(), &mut bounds);
@@ -338,7 +436,17 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
         base
     };
     fill(dc, r, bg, 0);
-    if active || hot {
+    if let Some((from, start)) = FADE.get()
+        && (id == from || id == dashboard::TAB.get())
+    {
+        let amount = (1. - (start.elapsed().as_secs_f32() / 0.125).min(1.)).powi(3);
+        fill(
+            dc,
+            r,
+            mix(bg, selected, if active { 1. - amount } else { amount }),
+            6,
+        );
+    } else if active || hot {
         fill(dc, r, selected, 6);
     }
     let ink = if d.itemState & ODS_DISABLED != 0 {
@@ -348,6 +456,19 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
     } else {
         fg
     };
+    if id == 19 {
+        icon(
+            dc,
+            rect(10, 0, 25, ht),
+            if COMPACT.get() {
+                "\u{e740}"
+            } else {
+                "\u{e73f}"
+            },
+            if hot { accent } else { muted },
+        );
+        return;
+    }
     let title = input(d.hwndItem);
     if side {
         let glyph = match id {
@@ -360,8 +481,6 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
             13 => "\u{e713}",
             17 => "\u{e8c8}",
             2 => "\u{e72c}",
-            9 => "\u{e897}",
-            19 => "\u{e740}",
             _ => "\u{eda2}",
         };
         icon(

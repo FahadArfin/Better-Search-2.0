@@ -32,6 +32,8 @@ pub struct Board {
     pub epoch: usize,
     pub motion: Option<Instant>,
     pub loading: bool,
+    last_system: Option<Instant>,
+    last_storage: Option<Instant>,
     depth: usize,
     cap: usize,
     logical: bool,
@@ -45,6 +47,26 @@ pub struct Board {
     page: usize,
 }
 impl Board {
+    // Reuse the last complete dashboard during quick tab changes, without
+    // keeping workers, icons or graphics resources alive off screen.
+    pub fn expire_hidden(&mut self) {
+        if TAB.get() != 52
+            && self
+                .last_system
+                .is_some_and(|v| v.elapsed() >= Duration::from_secs(3))
+        {
+            self.system = monitor::Sample::default();
+            self.last_system = None;
+        }
+        if TAB.get() != 51
+            && self
+                .last_storage
+                .is_some_and(|v| v.elapsed() >= Duration::from_secs(3))
+        {
+            self.folder = Folder::default();
+            self.last_storage = None;
+        }
+    }
     pub fn reset(&mut self) {
         self.targets.clear();
         self.motion = None;
@@ -55,8 +77,11 @@ impl Board {
         self.hover = None;
         self.focus = None;
         self.samples.clear();
-        self.system = monitor::Sample::default();
-        self.folder = Folder::default();
+        if self.folder.path != "All drives" || self.folder.offset != 0 {
+            self.folder = Folder::default();
+            self.last_storage = None;
+        }
+        self.expire_hidden();
         self.error.clear();
         self.trail.clear();
         self.page = 0;
@@ -92,6 +117,7 @@ impl Board {
     pub fn finish(&mut self, folder: Folder) {
         self.depth = self.trail.len().saturating_sub(1);
         self.folder = folder;
+        self.last_storage = Some(Instant::now());
         self.hover = None;
         self.targets.clear();
         self.ring.clear();
@@ -105,6 +131,7 @@ impl Board {
             self.samples.remove(0);
         }
         self.system = s;
+        self.last_system = Some(Instant::now());
         self.sort();
     }
     fn sort(&mut self) {

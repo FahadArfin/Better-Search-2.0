@@ -2,13 +2,13 @@
 
 A native Windows file finder written in Rust. Search a disk-backed index, monitor NTFS changes and inspect results without keeping millions of names in the application heap.
 
-[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.2/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.2)
+[Download for Windows x64](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.3/better-search.exe) · [Release, CLI and checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.3)
 
 ![Graphite desktop with a sample directory](preview.png)
 
 ## First run
 
-Launch **better-search.exe** as a normal user. The portable preview is unsigned. Select **Index drives** to review the drive letters and build the live index. Rebuild older indexes once for Storage and allocation data. A rebuild uses temporary disk space and keeps the previous snapshot available until replacement.
+Launch **better-search.exe** as a normal user. The portable preview is unsigned. Select **Refresh** to review the drive letters and build the live index. Rebuild older indexes once for Storage and allocation data. A rebuild uses temporary disk space and keeps the previous snapshot available until replacement.
 
 The app polls supported NTFS journals about every five seconds while open and replays available records at startup. Rebuild after a journal gap or changes to exclusions. Drives without readable journals require a manual refresh. Selection, scrolling, sorting and later pages can defer visible refresh. Repeat a query to refresh the view.
 
@@ -24,7 +24,8 @@ The updater trusts this repository and GitHub over HTTPS. The checksum verifies 
 
 | Action | Control |
 | --- | --- |
-| Switch between the main window and an always-on-top launcher | Ctrl+Alt+Space while running, or Compact |
+| Switch between the main window and an always-on-top launcher | Ctrl+Alt+Space while running, or the arrow icon beside Search |
+| View keyboard shortcuts | Settings → Shortcuts |
 | Focus search / clear input | Ctrl+F / Esc |
 | Select / open a result | Down / Enter or double-click |
 | Show in Explorer / properties | Ctrl+Enter / Alt+Enter |

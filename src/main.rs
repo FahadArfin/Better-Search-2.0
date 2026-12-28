@@ -214,13 +214,14 @@ unsafe fn run() -> anyhow::Result<()> {
         lpfnWndProc: Some(proc),
         hInstance: instance,
         hCursor: LoadCursorW(nil(), IDC_ARROW),
+        hIcon: LoadIconW(instance, 101usize as _),
         hbrBackground: (COLOR_WINDOW + 1) as _,
         lpszClassName: w!("BetterSearchDesktop"),
         ..Default::default()
     };
     RegisterClassW(&class);
     let h = CreateWindowExW(
-        0,
+        WS_EX_COMPOSITED,
         class.lpszClassName,
         w!("Better Search"),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -286,11 +287,10 @@ unsafe fn run() -> anyhow::Result<()> {
     ];
     let watch = Arc::new(AtomicUsize::new(0));
     let updater = button(54, concat!("Update  ·  ", env!("CARGO_PKG_VERSION")));
-    let scan = button(2, "Index drives");
+    let scan = button(2, "Refresh");
     let prev = button(3, "Previous");
     let next = button(4, "Next");
     let reveal = button(6, "Show in folder");
-    let help = button(9, "Shortcuts");
     let tools = button(13, "Settings");
     let saved = button(14, "Saved searches");
     let fav = button(15, "Favorites");
@@ -404,16 +404,15 @@ unsafe fn run() -> anyhow::Result<()> {
             "{} indexed    /    {} skipped    /    {}",
             s.entries,
             s.skipped,
-            scope(&db).unwrap_or_else(|_| {
-                "Partial test index · choose Index drives to expand".into()
-            })
+            scope(&db)
+                .unwrap_or_else(|_| { "Partial test index · choose Refresh to expand".into() })
         )
     };
     label(
         info,
         &stats(&db)
             .map(summary)
-            .unwrap_or_else(|_| "Choose Index drives to create your local filename index.".into()),
+            .unwrap_or_else(|_| "Choose Refresh to create your local filename index.".into()),
     );
     ShowWindow(hint, SW_HIDE);
     ShowWindow(h, SW_SHOW);
@@ -508,6 +507,7 @@ unsafe fn run() -> anyhow::Result<()> {
             if (50..=52).contains(&msg.wParam) {
                 let id = msg.wParam;
                 if TAB.get() != id {
+                    ui::start_tab_fade(h, TAB.get());
                     TAB.set(id);
                     if id == 50 {
                         let q = input(edit).to_ascii_lowercase();
@@ -541,16 +541,16 @@ unsafe fn run() -> anyhow::Result<()> {
                                 if tx.send(Event::System(ticket, monitor.sample())).is_err() {
                                     return;
                                 }
+                                PostMessageW(target as HWND, WM_TIMER, 1, 0);
                                 thread::sleep(Duration::from_secs(2));
                             }
                         });
                     }
-                    for tab in tabs {
-                        InvalidateRect(tab, nil(), 0);
-                    }
-                    PostMessageW(h, ACTION, 10, 0);
+                    // Finish layout before a paint can see a new tab with the previous controls.
+                    msg.wParam = 10;
+                } else {
+                    continue;
                 }
-                continue;
             }
             if msg.wParam == 53 {
                 let pt = board_point(msg.lParam);
@@ -617,57 +617,29 @@ unsafe fn run() -> anyhow::Result<()> {
                     }
 
                     let l = ui::left();
-
-                    for (i, n) in tabs.iter().enumerate() {
-                        MoveWindow(*n, 10, 12 + i as i32 * 43, l - 21, 41, 1);
-                        ShowWindow(*n, if l > 0 { SW_SHOW } else { SW_HIDE });
+                    let search = TAB.get() == 50;
+                    let expanded = l > 0;
+                    let mut layout = ui::Layout::default();
+                    for (i, tab) in tabs.iter().enumerate() {
+                        layout.place(
+                            *tab,
+                            10,
+                            12 + i as i32 * 43,
+                            if i == 0 { 127 } else { 167 },
+                            41,
+                            expanded,
+                        );
                     }
                     for (i, n) in roots.iter().enumerate() {
-                        MoveWindow(*n, 10, 191 + i as i32 * 36, l - 21, 35, 1);
-                        ShowWindow(*n, if l > 0 { SW_SHOW } else { SW_HIDE });
+                        layout.place(*n, 10, 191 + i as i32 * 36, 167, 35, expanded);
                     }
-                    MoveWindow(updater, 10, y - 73, 166, 32, 1);
-                    ShowWindow(updater, if l > 0 { SW_SHOW } else { SW_HIDE });
-                    let search = TAB.get() == 50;
-                    for ctl in [
-                        edit,
-                        help,
-                        float,
-                        info,
-                        sort,
-                        list,
-                        pane,
-                        hint,
-                        status,
-                        reveal,
-                        prev,
-                        next,
-                        tools,
-                        saved,
-                        fav,
-                        scan,
-                        preview_btn,
-                        dup,
-                    ]
-                    .into_iter()
-                    .chain(filters)
-                    .chain([pane_title, clear])
-                    {
-                        let visible = search
-                            && (![pane, pane_title].contains(&ctl) || inspecting)
-                            && (ctl != hint || HITS.with_borrow(|hits| hits.is_empty()))
-                            && (l > 0 || ![tools, saved, fav, scan, help, dup].contains(&ctl));
-                        ShowWindow(ctl, if visible { SW_SHOW } else { SW_HIDE });
-                    }
-                    if !search {
-                        SetFocus(tabs[TAB.get() - 50]);
-                        InvalidateRect(h, nil(), 0);
-                        continue;
-                    }
+                    layout.place(updater, 10, y - 73, 166, 32, expanded);
+                    layout.place(float, if expanded { 140 } else { 12 }, 16, 37, 41, true);
                     let pw = ui::preview_width(x);
                     let width = x - l - 32 - pw;
+                    let field = ui::field_left();
                     for (ctrl, a, b, w, ht) in [
-                        (edit, l + 52, 27, x - l - 116, 25),
+                        (edit, field + 36, 27, x - field - 100, 25),
                         (clear, x - 56, 22, 35, 32),
                         (filters[0], l + 16, 68, 155, 34),
                         (filters[1], l + 174, 68, 110, 34),
@@ -686,24 +658,31 @@ unsafe fn run() -> anyhow::Result<()> {
                         (saved, 10, 412, 166, 32),
                         (fav, 10, 445, 166, 32),
                         (dup, 10, 478, 166, 32),
-                        (scan, 10, y - 172, 166, 32),
-                        (help, 10, y - 139, 166, 32),
+                        (scan, 10, y - 106, 166, 32),
                         (tools, 10, y - 40, 166, 32),
-                        (
-                            float,
-                            if l > 0 { 10 } else { x - 440 },
-                            if l > 0 { y - 106 } else { y - 72 },
-                            if l > 0 { 166 } else { 104 },
-                            32,
-                        ),
                     ] {
-                        MoveWindow(ctrl, a, b, w.max(1), ht.max(1), 1);
+                        let visible = search
+                            && (![pane, pane_title].contains(&ctrl) || inspecting)
+                            && (ctrl != hint || HITS.with_borrow(|hits| hits.is_empty()))
+                            && (expanded || ![tools, saved, fav, scan, dup].contains(&ctrl));
+                        layout.place(ctrl, a, b, w, ht, visible);
                     }
-                    if tabs.contains(&GetFocus()) {
+                    let title = if expanded { "Compact" } else { "Expand" };
+                    if input(float) != title {
+                        label(float, title)
+                    }
+                    layout.apply();
+                    if !search {
+                        SetFocus(tabs[TAB.get() - 50]);
+                    } else if tabs.contains(&GetFocus()) {
                         SetFocus(edit);
                     }
-                    label(float, if l > 0 { "Compact" } else { "Expand" });
-                    InvalidateRect(h, nil(), 1);
+                    RedrawWindow(
+                        h,
+                        nil(),
+                        nil(),
+                        RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE,
+                    );
                 }
                 19 => {
                     actions::toggle_float(h, edit, &mut original);
@@ -724,10 +703,15 @@ unsafe fn run() -> anyhow::Result<()> {
                         "Fuzzy search",
                         "Toggle rebuild compression",
                         "Rebuild live index from NTFS (UAC)",
+                        "",
+                        "Shortcuts",
                     ]
                     .map(String::from);
                     let cmd = popup(h, tools, &items);
                     match cmd {
+                        16 => {
+                            PostMessageW(h, ACTION, 9, 0);
+                        }
                         14 => {
                             if MessageBoxW(
                                 h,
@@ -835,7 +819,6 @@ unsafe fn run() -> anyhow::Result<()> {
                                 SetFocus(list);
                             }
                         }
-                        ShowWindow(pane, if inspecting { SW_SHOW } else { SW_HIDE });
                         PostMessageW(h, ACTION, 10, 0);
                     }
                     preview_seq += 1;
@@ -971,9 +954,9 @@ unsafe fn run() -> anyhow::Result<()> {
                     MessageBoxW(
                         h,
                         w!(
-                            "Prefix ~ for one typo. Both scan methods use the same live database.\nCtrl+Alt+Space switches to compact mode. F3 previews.\nCtrl+D saves a search. Ctrl+B pins a result.\n\next:pdf,docx    •    type:folder    •    drive:E\npath:downloads    •    days:7    •    min:5mb    •    max:2gb\nsort:new    •    sort:name    •    sort:size\n\nExample    invoice ext:pdf days:90\n\nCtrl+F focuses search. Esc clears it. Enter opens. Ctrl+Enter reveals. Alt+Enter shows properties. Ctrl+Shift+C copies the file. Ctrl+C copies a selected path.\nSorting broad results can take longer."
+                            "Prefix ~ for one typo. Both scan methods use the same live database.\nCtrl+Alt+Space or the top-left arrow icon switches compact mode. F3 previews.\nCtrl+D saves a search. Ctrl+B pins a result.\n\next:pdf,docx    •    type:folder    •    drive:E\npath:downloads    •    days:7    •    min:5mb    •    max:2gb\nsort:new    •    sort:name    •    sort:size\n\nExample    invoice ext:pdf days:90\n\nCtrl+F focuses search. Esc clears it. Enter opens. Ctrl+Enter reveals. Alt+Enter shows properties. Ctrl+Shift+C copies the file. Ctrl+C copies a selected path.\nSorting broad results can take longer."
                         ),
-                        w!("Filter guide"),
+                        w!("Shortcuts"),
                         MB_OK,
                     );
                 }
@@ -1031,8 +1014,7 @@ unsafe fn run() -> anyhow::Result<()> {
                             .collect::<Vec<_>>()
                             .join(", ")
                     );
-                    if MessageBoxW(h, wide(&question).as_ptr(), w!("Index drives"), MB_OKCANCEL)
-                        != IDOK
+                    if MessageBoxW(h, wide(&question).as_ptr(), w!("Refresh"), MB_OKCANCEL) != IDOK
                     {
                         continue;
                     }
@@ -1101,6 +1083,10 @@ unsafe fn run() -> anyhow::Result<()> {
             }
             continue;
         }
+        if msg.message == WM_TIMER && msg.wParam == 5 {
+            ui::tick_tab_fade(h, &tabs);
+            continue;
+        }
         if msg.message == WM_TIMER && msg.wParam == 4 {
             KillTimer(h, 4);
             if !updating {
@@ -1126,6 +1112,7 @@ unsafe fn run() -> anyhow::Result<()> {
             continue;
         }
         if msg.message == WM_TIMER {
+            STATE.with_borrow_mut(|b| b.expire_hidden());
             if TAB.get() == 52 && STATE.with_borrow_mut(|b| b.icons.collect()) {
                 InvalidateRect(h, nil(), 0);
             }
@@ -1173,7 +1160,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     ))?;
                 } else {
                     label(status, "No index yet");
-                    label(hint, "Start by selecting Index drives in the sidebar.");
+                    label(hint, "Start by selecting Refresh in the sidebar.");
                     if TAB.get() == 50 {
                         ShowWindow(hint, SW_SHOW);
                     }
@@ -1308,7 +1295,7 @@ unsafe fn run() -> anyhow::Result<()> {
                     ),
                     Event::Done(res) => {
                         cancel = None;
-                        label(scan, "Index drives");
+                        label(scan, "Refresh");
                         if closing {
                             PostQuitMessage(0);
                         }

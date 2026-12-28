@@ -1,4 +1,9 @@
 fn main() {
+    println!("cargo:rerun-if-changed=better-search.rc");
+    println!("cargo:rerun-if-changed=assets/better-search.ico");
+    embed_resource::compile_for("better-search.rc", ["better-search"], embed_resource::NONE)
+        .manifest_required()
+        .unwrap();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bin=better-search=/MANIFEST:EMBED");
         println!(
