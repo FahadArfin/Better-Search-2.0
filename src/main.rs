@@ -292,6 +292,7 @@ enum Event {
     Progress(Stats),
     Done(Result<Stats, String>),
     RebuildPrompt(LiveIndex, Vec<PathBuf>, &'static str),
+    Deferred(LiveIndex),
     Synced(LiveIndex, Result<usize, String>),
     Preview(usize, Content),
     Playback(usize, Result<video::State, String>),
@@ -674,6 +675,8 @@ unsafe fn run() -> anyhow::Result<()> {
     let mut syncing = false;
     // Let initial searches read before a large journal replay takes the write lock.
     let mut poll = Instant::now() + Duration::from_secs(2);
+    let mut probe = Instant::now() + Duration::from_secs(60);
+    let mut check_pressure = false;
     let mut pending = false;
     let mut drive_changed = false;
     let mut drive_scope = String::new();
@@ -1661,11 +1664,13 @@ unsafe fn run() -> anyhow::Result<()> {
             if TAB.get() == 52 && STATE.with_borrow_mut(|b| b.icons.collect()) {
                 InvalidateRect(h, nil(), 0);
             }
+            // A header-only check avoids opening SQLite during long quiet intervals.
+            let probe_only = Instant::now() < poll;
             if !closing
                 && ready.is_none()
                 && !syncing
                 && cancel.is_none()
-                && Instant::now() >= poll
+                && (!probe_only || (check_pressure && Instant::now() >= probe))
                 && db.exists()
                 && (TAB.get() != 51 || !STATE.with_borrow(|b| b.loading))
             {
@@ -1674,6 +1679,10 @@ unsafe fn run() -> anyhow::Result<()> {
                 let path = db.clone();
                 let mut worker = std::mem::take(&mut live);
                 thread::spawn(move || {
+                    if probe_only && !worker.journal_pressure() {
+                        let _ = out.send(Event::Deferred(worker));
+                        return;
+                    }
                     let result = worker.sync(&path).map_err(|e| e.to_string());
                     let _ = out.send(Event::Synced(worker, result));
                 });
@@ -1906,6 +1915,16 @@ unsafe fn run() -> anyhow::Result<()> {
                             let _ = tx.send(Event::Done(res.map_err(|e| e.to_string())));
                         });
                     }
+                    Event::Deferred(worker) => {
+                        live = worker;
+                        syncing = false;
+                        probe = Instant::now() + Duration::from_secs(60);
+                        if closing {
+                            PostQuitMessage(0);
+                        } else if let Some(action) = queued_refresh.take() {
+                            PostMessageW(h, ACTION, 2, action);
+                        }
+                    }
                     Event::Synced(worker, result) => {
                         live = worker;
                         syncing = false;
@@ -1913,7 +1932,9 @@ unsafe fn run() -> anyhow::Result<()> {
                             PostQuitMessage(0);
                             continue;
                         }
-                        poll = Instant::now() + activity.record(&result, live.commits);
+                        poll = Instant::now() + activity.record(&result, &live);
+                        probe = Instant::now() + Duration::from_secs(60);
+                        check_pressure = result.is_ok() && poll > probe;
                         if let Some(action) = queued_refresh.take() {
                             PostMessageW(h, ACTION, 2, action);
                         }

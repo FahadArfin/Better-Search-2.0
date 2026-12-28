@@ -332,7 +332,7 @@ impl LiveIndex {
             );
         }
         self.positions.insert(drive.clone(), (j, persisted, cursor));
-        while cursor < end || !retry.is_empty() {
+        while cursor < end || !retry.is_empty() || persisted < first {
             self.buffer.resize(256 * 1024, 0);
             let mut parents = retry.clone();
             // Reuse one block across bursts. Stop at a block boundary to keep the cursor atomic.
@@ -406,7 +406,8 @@ impl LiveIndex {
             }
             // Persist progress atomically with real changes. During unrelated churn
             // checkpoint only after a quarter of the retained journal (minimum 1 MiB).
-            let checkpoint = tx.total_changes() != before_batch
+            let checkpoint = persisted < first
+                || tx.total_changes() != before_batch
                 || cursor - persisted >= ((end - first) / 4).max(1 << 20);
             if checkpoint && persisted != cursor {
                 tx.execute(

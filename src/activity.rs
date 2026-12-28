@@ -25,7 +25,23 @@ pub fn desktop(db: &Path) -> anyhow::Result<Option<fs::File>> {
     Ok(None)
 }
 
+// Allow headroom under 500 decimal MB/day for startup and forced catch-up.
+// Never spend idle time as credit for an unlimited burst.
+const DAILY_BYTES: u64 = 420_000_000;
+fn pace(bytes: u64) -> Duration {
+    Duration::from_secs(bytes.saturating_mul(86400).div_ceil(DAILY_BYTES).min(3600))
+}
+
+fn written() -> Option<u64> {
+    let mut io = IO_COUNTERS::default();
+    (unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut io) } != 0)
+        .then_some(io.WriteTransferCount)
+}
+
 pub struct Activity {
+    previous: Option<u64>,
+    delay: Duration,
+    busy: String,
     pub quiet: bool,
     started: Instant,
     idle: u32,
@@ -39,6 +55,9 @@ impl Activity {
         Self {
             quiet: lines(db, "ssd").first().is_none_or(|x| x != "off"),
             started: Instant::now(),
+            previous: written(),
+            delay: Duration::ZERO,
+            busy: String::new(),
             idle: 0,
             polls: 0,
             commits: 0,
@@ -46,10 +65,30 @@ impl Activity {
         }
     }
     pub fn interval(&self) -> Duration {
-        let (base, limit) = if self.quiet { (60, 180) } else { (5, 60) };
-        Duration::from_secs((base << self.idle.min(4)).min(limit))
+        let (base, limit) = if self.quiet { (60, 900) } else { (5, 60) };
+        let normal = Duration::from_secs((base << self.idle.min(4)).min(limit));
+        if self.quiet {
+            normal.max(self.delay)
+        } else {
+            normal
+        }
     }
-    pub fn record(&mut self, result: &Result<usize, String>, commits: u64) -> Duration {
+    pub fn record(&mut self, result: &Result<usize, String>, live: &LiveIndex) -> Duration {
+        self.busy = live.busy_folders();
+        self.record_sample(result, live.commits, written())
+    }
+    fn record_sample(
+        &mut self,
+        result: &Result<usize, String>,
+        commits: u64,
+        current: Option<u64>,
+    ) -> Duration {
+        self.delay = current
+            .zip(self.previous)
+            .map_or(Duration::ZERO, |(end, start)| {
+                pace(end.saturating_sub(start))
+            });
+        self.previous = current;
         self.polls += 1;
         self.commits = commits;
         self.last = match result {
@@ -86,8 +125,16 @@ impl Activity {
                 next.saturating_duration_since(Instant::now()).as_secs()
             )
         };
+        let folders = if self.busy.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\nFrequently changed folders (approx. batches)\n{}",
+                self.busy
+            )
+        };
         format!(
-            "This desktop session    {} min\n{totals}\n\nJournal checks    {}\nIndex commits    {}\nLast check    {}\n{state}\n\nWindows process I/O includes cached and non-disk transfers. These counters do not measure physical SSD writes or separate helper processes.",
+            "This desktop session    {} min\n{totals}\n\nJournal checks    {}\nIndex commits    {}\nLast check    {}\n{state}{folders}\n\nWindows process I/O includes cached and non-disk transfers. These counters do not measure physical SSD writes or separate helper processes.",
             self.started.elapsed().as_secs() / 60,
             self.polls,
             self.commits,
@@ -105,13 +152,28 @@ mod tests {
         let db = dir.path().join("index.sqlite");
         let mut a = Activity::new(&db);
         assert!(a.quiet);
-        for expected in [120, 180, 180] {
-            assert_eq!(a.record(&Ok(0), 0).as_secs(), expected)
+        for expected in [120, 240, 480, 900, 900] {
+            assert_eq!(a.record_sample(&Ok(0), 0, Some(0)).as_secs(), expected)
         }
-        assert_eq!(a.record(&Ok(1), 1).as_secs(), 60);
-        assert_eq!(a.record(&Err("gap".into()), 1).as_secs(), 300);
+        assert_eq!(a.record_sample(&Ok(1), 1, Some(0)).as_secs(), 60);
+        assert_eq!(
+            a.record_sample(&Err("gap".into()), 1, Some(0)).as_secs(),
+            300
+        );
         save_lines(&db, "ssd", &["off".into()]).unwrap();
         assert_eq!(Activity::new(&db).interval().as_secs(), 5);
+    }
+    #[test]
+    fn budget_charges_only_new_writes_and_respects_fast_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Activity::new(&dir.path().join("db"));
+        a.previous = Some(100);
+        assert_eq!(a.record_sample(&Ok(1), 1, Some(4_200_100)).as_secs(), 864);
+        assert_eq!(a.record_sample(&Ok(1), 2, Some(4_200_100)).as_secs(), 60);
+        assert_eq!(a.record_sample(&Ok(1), 3, Some(u64::MAX)).as_secs(), 3600);
+        a.quiet = false;
+        assert_eq!(a.interval().as_secs(), 5);
+        assert_eq!(pace(0), Duration::ZERO);
     }
     #[test]
     fn desktop_lock_releases() {
