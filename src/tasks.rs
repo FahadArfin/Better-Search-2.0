@@ -186,57 +186,51 @@ pub unsafe fn menu(h: HWND, point: POINT, target: Target) -> Result<()> {
     } else {
         format!("{} (PID {})", target.name, target.primary.0)
     };
-    let menu = CreatePopupMenu();
-    ensure!(!menu.is_null(), "Could not open task menu.");
-    let add = |id: usize, label: &str, enabled: bool| {
-        AppendMenuW(
-            menu,
-            if enabled { MF_STRING } else { MF_GRAYED },
-            id,
-            wide(&label.replace('&', "&&")).as_ptr(),
-        );
-    };
-    add(0, &what, false);
-    AppendMenuW(menu, MF_SEPARATOR, 0, nil());
+    use context_menu::{Item, Symbol};
     let pause = match (paused, group) {
         (true, true) => "Resume paused processes",
         (true, false) => "Resume",
         (false, true) => "Pause app",
         (false, false) => "Pause",
     };
-    add(1, pause, paused || (allowed && state_api().is_some()));
-    add(
-        2,
-        if group {
-            "End app\u{2026}"
-        } else {
-            "End task\u{2026}"
-        },
-        allowed,
-    );
-    AppendMenuW(menu, MF_SEPARATOR, 0, nil());
-    add(3, "Open file location", path.is_some());
-    add(4, "Copy file path", path.is_some());
-    add(
-        5,
-        if group {
-            "Copy process IDs"
-        } else {
-            "Copy process ID"
-        },
-        true,
-    );
-    add(6, "Properties", path.is_some());
-    let choice = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-        point.x,
-        point.y,
-        0,
+    let choice = context_menu::show(
         h,
-        nil(),
-    );
-    DestroyMenu(menu);
+        point,
+        vec![
+            Item::new(0, Symbol::Process, &what.replace('&', "&&"), false),
+            Item::divider(),
+            Item::new(
+                1,
+                if paused { Symbol::Play } else { Symbol::Pause },
+                pause,
+                paused || (allowed && state_api().is_some()),
+            ),
+            Item::new(
+                2,
+                Symbol::Stop,
+                if group {
+                    "End app\u{2026}"
+                } else {
+                    "End task\u{2026}"
+                },
+                allowed,
+            ),
+            Item::divider(),
+            Item::new(3, Symbol::Folder, "Open file location", path.is_some()),
+            Item::new(4, Symbol::Link, "Copy file path", path.is_some()),
+            Item::new(
+                5,
+                Symbol::Id,
+                if group {
+                    "Copy process IDs"
+                } else {
+                    "Copy process ID"
+                },
+                true,
+            ),
+            Item::new(6, Symbol::Info, "Properties", path.is_some()),
+        ],
+    )?;
     match choice {
         1 if paused => STATE.with_borrow_mut(|b| b.pauses.release(keys)),
         1 if allowed => STATE.with_borrow_mut(|b| b.pauses.pause(keys))?,

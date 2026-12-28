@@ -66,7 +66,8 @@ pub unsafe fn menu(h: HWND, list: HWND, l: LPARAM) -> Option<FileAction> {
         PostMessageW(h, ACTION, 40, 0);
     }
     let path = selected(list)?;
-    let m = CreatePopupMenu();
+    use context_menu::{Item, Symbol};
+    let mut items = Vec::new();
     let choices = [
         (Open, "&Open\tEnter"),
         (With, "Open &with…"),
@@ -78,26 +79,22 @@ pub unsafe fn menu(h: HWND, list: HWND, l: LPARAM) -> Option<FileAction> {
     ];
     for (i, (action, title)) in choices.iter().enumerate() {
         if matches!(action, Copy | Delete | Properties) {
-            AppendMenuW(m, MF_SEPARATOR, 0, nil());
+            items.push(Item::divider());
         }
-        let flags = if *action == With && std::path::Path::new(&path).is_dir() {
-            MF_GRAYED
-        } else {
-            MF_STRING
+        let symbol = match action {
+            Open => Symbol::Open,
+            With => Symbol::Apps,
+            Reveal => Symbol::Folder,
+            Copy => Symbol::Copy,
+            Path => Symbol::Link,
+            Delete => Symbol::Delete,
+            Properties => Symbol::Info,
         };
-        AppendMenuW(m, flags, i + 1, wide(title).as_ptr());
+        let enabled = *action != With || !std::path::Path::new(&path).is_dir();
+        items.push(Item::new(i + 1, symbol, title, enabled));
     }
-    let id = TrackPopupMenu(
-        m,
-        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-        point.x,
-        point.y,
-        0,
-        h,
-        nil(),
-    );
-    DestroyMenu(m);
-    choices.get(id.checked_sub(1)? as usize).map(|v| v.0)
+    let id = context_menu::show(h, point, items).ok()?;
+    choices.get(id.checked_sub(1)?).map(|v| v.0)
 }
 
 // CF_HDROP is a DROPFILES header followed by a double-NUL terminated path list.

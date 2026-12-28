@@ -4,6 +4,7 @@ use better_search::*;
 mod actions;
 mod shell;
 use shell::FileAction;
+mod context_menu;
 mod dashboard;
 mod icons;
 mod monitor;
@@ -158,6 +159,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         WM_PAINT => {
             ui::paint(h);
             0
+        }
+        WM_MENUCHAR => {
+            context_menu::mnemonic(w as u16).unwrap_or_else(|| DefWindowProcW(h, msg, w, l))
+        }
+        WM_MEASUREITEM if (*(l as *const MEASUREITEMSTRUCT)).CtlType == ODT_MENU => {
+            context_menu::measure(&mut *(l as *mut MEASUREITEMSTRUCT));
+            1
+        }
+        WM_DRAWITEM if (*(l as *const DRAWITEMSTRUCT)).CtlType == ODT_MENU => {
+            context_menu::draw(&*(l as *const DRAWITEMSTRUCT));
+            1
         }
         WM_MEASUREITEM => {
             (*(l as *mut MEASUREITEMSTRUCT)).itemHeight = 34;
