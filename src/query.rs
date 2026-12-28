@@ -41,6 +41,9 @@ pub fn query(
     offset: usize,
     cancel: Option<(Arc<AtomicUsize>, usize)>,
 ) -> Result<Vec<Hit>> {
+    if let Some(text) = q.trim().strip_prefix("mft:") {
+        return mft::find(db, text.trim(), offset);
+    }
     let mut c = reader(db)?;
     if let Some((latest, id)) = cancel {
         c.progress_handler(2000, Some(move || latest.load(Ordering::Relaxed) != id))?;

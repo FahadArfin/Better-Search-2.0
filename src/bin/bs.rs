@@ -5,6 +5,12 @@ fn main() -> Result<()> {
     let db = database()?;
     let start = std::time::Instant::now();
     match args.next().as_deref() {
+        Some("mft") => {
+            println!(
+                "{} MFT records",
+                build_mft(&db, &args.map(std::path::PathBuf::from).collect::<Vec<_>>())?
+            );
+        }
         Some("index") => {
             let roots = args
                 .map(std::path::absolute)
