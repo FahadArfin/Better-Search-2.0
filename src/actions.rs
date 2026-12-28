@@ -5,6 +5,24 @@ pub unsafe fn selected(list: HWND) -> Option<String> {
     HITS.with_borrow(|v| v.get(i as usize).map(|a| a.path.clone()))
 }
 pub unsafe fn popup(h: HWND, anchor: HWND, items: &[String]) -> usize {
+    menu_at(h, anchor, items, None)
+}
+
+pub unsafe fn settings(h: HWND, anchor: HWND, items: &[String], logical: bool) -> usize {
+    let mut choices = items.to_vec();
+    if !choices.is_empty() {
+        choices.push(String::new());
+    }
+    let first = choices.len() + 1;
+    choices.extend([
+        "Storage size   On disk".into(),
+        "Storage size   Logical".into(),
+    ]);
+    let cmd = menu_at(h, anchor, &choices, Some((first, logical)));
+    if cmd >= first { 22 + cmd - first } else { cmd }
+}
+
+unsafe fn menu_at(h: HWND, anchor: HWND, items: &[String], radio: Option<(usize, bool)>) -> usize {
     let menu = CreatePopupMenu();
     for (i, item) in items.iter().enumerate() {
         if item.is_empty() {
@@ -17,6 +35,16 @@ pub unsafe fn popup(h: HWND, anchor: HWND, items: &[String]) -> usize {
                 wide(&item.replace('&', "&&")).as_ptr(),
             );
         }
+    }
+    if let Some((first, logical)) = radio {
+        let first = first as u32;
+        CheckMenuRadioItem(
+            menu,
+            first,
+            first + 1,
+            first + u32::from(logical),
+            MF_BYCOMMAND,
+        );
     }
     let mut pos = RECT::default();
     GetWindowRect(anchor, &mut pos);

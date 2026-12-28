@@ -23,7 +23,6 @@ enum Jump {
     Sort(usize),
     Inspect(u32, u64),
     Refresh,
-    Mode,
     Chart(View),
     Layout(Panes),
 }
@@ -61,7 +60,7 @@ pub struct Board {
     last_storage: Option<Instant>,
     depth: usize,
     cap: usize,
-    logical: bool,
+    pub logical: bool,
     view: View,
     panes: Panes,
     transition: Option<(Instant, f32)>,
@@ -140,6 +139,26 @@ impl Board {
         self.trail.clear();
         self.tree = tree::Tree::default();
         self.page = 0;
+    }
+    pub fn set_size_mode(
+        &mut self,
+        logical: bool,
+        db: &std::path::Path,
+        tx: &mpsc::Sender<Event>,
+    ) -> anyhow::Result<()> {
+        if self.logical != logical {
+            let value = if logical { "logical" } else { "disk" };
+            save_lines(db, "storageSize", &[value.into()])?;
+            self.logical = logical;
+            self.page = 0;
+            if let Some(v) = self.trail.last_mut() {
+                v.1 = 0;
+            }
+            if TAB.get() == 51 {
+                self.load(db.to_owned(), tx.clone());
+            }
+        }
+        Ok(())
     }
     pub fn load(&mut self, db: PathBuf, tx: mpsc::Sender<Event>) {
         self.loading = true;
@@ -346,7 +365,7 @@ impl Board {
         if self.loading
             && matches!(
                 j,
-                Jump::Child(_) | Jump::Nested(_) | Jump::More(_) | Jump::Mode | Jump::Refresh
+                Jump::Child(_) | Jump::Nested(_) | Jump::More(_) | Jump::Refresh
             )
         {
             return None;
@@ -449,12 +468,6 @@ impl Board {
                 return None;
             }
             Jump::Refresh => (),
-            Jump::Mode => {
-                self.logical = !self.logical;
-                if let Some(v) = self.trail.last_mut() {
-                    v.1 = 0;
-                }
-            }
         }
         if !matches!(j, Jump::More(_)) {
             self.page = 0;
@@ -529,50 +542,67 @@ unsafe fn disks(dc: HDC, x: i32, y: i32, b: &mut Board) {
     let f = &b.folder;
     let hits = &mut b.targets;
     text(dc, rect(28, 62, 230, 44), "Disk usage", ink, 25, true);
-    for (i, (view, label)) in [
-        (View::Rings, "Rings"),
-        (View::Bars, "Bars"),
-        (View::Map, "Treemap"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let r = rect(x - 504 + i as i32 * 85, 68, 81, 32);
+    let start = x - 382;
+    fill(dc, rect(start, 65, 307, 38), line, 12);
+    fill(dc, rect(start + 1, 66, 305, 36), card, 11);
+    for (view, label, offset, width) in [
+        (View::Rings, "Rings", 3, 96),
+        (View::Bars, "Bars", 99, 91),
+        (View::Map, "Treemap", 190, 114),
+    ] {
+        let r = rect(start + offset, 68, width, 32);
         let action = Jump::Chart(view);
-        fill(
-            dc,
-            r,
-            if b.view == view || b.hover == Some(action) {
-                colors()[5]
-            } else {
-                card
-            },
-            5,
-        );
-        if b.view == view {
-            fill(dc, rect(r.left + 10, r.bottom - 2, 61, 2), accent, 0);
+        let active = b.view == view;
+        let hot = b.hover == Some(action);
+        let bg = if active {
+            colors()[5]
+        } else if hot {
+            line
+        } else {
+            card
+        };
+        let fg = if active {
+            accent
+        } else if hot {
+            ink
+        } else {
+            muted
+        };
+        if active || hot {
+            fill(dc, r, bg, 9);
         }
-        text(
-            dc,
-            rect(r.left + 10, 68, 70, 32),
-            label,
-            if b.view == view { accent } else { muted },
-            15,
-            true,
-        );
+        let a = r.left + 14;
+        match view {
+            View::Rings => {
+                // Subpixel edge coverage keeps the two thin arcs smooth at 16 px.
+                for y in 0..16 {
+                    for x in 0..16 {
+                        let dx = x as f32 - 7.5;
+                        let dy = y as f32 - 7.5;
+                        if (dy < 0. && dx.abs() < 1.) || (dx > 0. && dy.abs() < 1.) {
+                            continue;
+                        }
+                        let coverage = (1.9 - (dx.hypot(dy) - 6.5).abs()).clamp(0., 1.);
+                        if coverage > 0. {
+                            SetPixelV(dc, a + x, 76 + y, ui::rgb(ui::mix(bg, fg, coverage)));
+                        }
+                    }
+                }
+            }
+            View::Bars => {
+                for (i, w) in [16, 11, 7].into_iter().enumerate() {
+                    fill(dc, rect(a, 77 + 5 * i as i32, w, 3), fg, 0);
+                }
+            }
+            View::Map => {
+                fill(dc, rect(a, 77, 7, 14), fg, 0);
+                fill(dc, rect(a + 9, 77, 7, 8), fg, 0);
+                fill(dc, rect(a + 9, 87, 7, 4), fg, 0);
+            }
+        }
+        text(dc, rect(a + 24, 68, width - 41, 32), label, fg, 14, true);
         hits.push((r, action));
     }
-    link(
-        dc,
-        rect(x - 239, 68, 163, 32),
-        if b.logical {
-            "Size: Logical  ⇄"
-        } else {
-            "Size: On disk  ⇄"
-        },
-        Jump::Mode,
-        hits,
-    );
     let refresh = rect(x - 65, 68, 37, 32);
     fill(
         dc,

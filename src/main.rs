@@ -319,6 +319,11 @@ unsafe fn run() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    STATE.with_borrow_mut(|b| {
+        b.logical = lines(&db, "storageSize")
+            .first()
+            .is_some_and(|v| v == "logical")
+    });
     ui::THEME.set(
         lines(&db, "theme")
             .first()
@@ -876,14 +881,7 @@ unsafe fn run() -> anyhow::Result<()> {
                         dashboard::capacity(y) as i32 * 32,
                         TAB.get() == 52,
                     );
-                    layout.place(
-                        updater,
-                        l - 178,
-                        y - if TAB.get() == 51 { 46 } else { 73 },
-                        166,
-                        32,
-                        expanded,
-                    );
+                    layout.place(updater, l - 178, y - 73, 166, 32, expanded);
                     layout.place(
                         float,
                         10 + l * 135 / 188,
@@ -927,7 +925,14 @@ unsafe fn run() -> anyhow::Result<()> {
                                     && HITS.with_borrow(|hits| hits.count == 0)))
                             && (ctrl != status || !input(status).is_empty())
                             && (expanded || ![tools, scan].contains(&ctrl));
-                        layout.place(ctrl, a, b, w, ht, visible);
+                        layout.place(
+                            ctrl,
+                            a,
+                            b,
+                            w,
+                            ht,
+                            visible || (ctrl == tools && expanded && TAB.get() == 51),
+                        );
                     }
                     let title = if expanded { "Compact" } else { "Expand" };
                     if input(float) != title {
@@ -1069,8 +1074,26 @@ unsafe fn run() -> anyhow::Result<()> {
                         "Duplicates",
                     ]
                     .map(String::from);
-                    let cmd = popup(h, tools, &items);
+                    let cmd = actions::settings(
+                        h,
+                        tools,
+                        if TAB.get() == 51 { &[] } else { &items },
+                        STATE.with_borrow(|b| b.logical),
+                    );
                     match cmd {
+                        22 | 23 => {
+                            if let Err(e) =
+                                STATE.with_borrow_mut(|b| b.set_size_mode(cmd == 23, &db, &send))
+                            {
+                                MessageBoxW(
+                                    h,
+                                    wide(&e.to_string()).as_ptr(),
+                                    w!("Storage settings"),
+                                    MB_ICONERROR,
+                                );
+                            }
+                            InvalidateRect(h, nil(), 0);
+                        }
                         18..=20 => {
                             PostMessageW(h, ACTION, [14, 15, 17][cmd - 18], 0);
                         }
