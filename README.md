@@ -6,9 +6,9 @@
 
 Native Windows desktop and CLI · Rust · SQLite FTS5 · NTFS journal updates
 
-[**Download for Windows x64 ↓**](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.17/better-search.exe)　·　[Website](https://fahadarfin.github.io/Better-Search-2.0/)　·　[CLI & checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.17)　·　[User guide](GUIDE.md)
+[**Download for Windows x64 ↓**](https://github.com/FahadArfin/Better-Search-2.0/releases/download/v0.4.18/better-search.exe)　·　[Website](https://fahadarfin.github.io/Better-Search-2.0/)　·　[CLI & checksums](https://github.com/FahadArfin/Better-Search-2.0/releases/tag/v0.4.18)　·　[User guide](GUIDE.md)
 
-Portable, unsigned preview **v0.4.17**
+Portable, unsigned preview **v0.4.18**
 
 </div>
 
@@ -68,6 +68,8 @@ Screenshots show v0.4.17 with a sample project and a filtered live process view.
 | `~workspcae` | Names within one typo of the query |
 
 **Local storage** · The index contains unencrypted names, paths and metadata under `%LOCALAPPDATA%\BetterSearch`. Rebuilds need temporary disk space. Drives without readable NTFS journals need manual refreshes.
+
+**SSD-friendly mode** is on by default. Journal checks wait 60–180 seconds between passes. Use **Refresh** to check now or **Settings → Read / write activity** to see session counters. [How background updates work](GUIDE.md#background-io)
 
 **Updates** · Use **Update** in the sidebar to check GitHub. Download the optional CLI separately.
 

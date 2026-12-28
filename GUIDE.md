@@ -16,6 +16,17 @@ After startup, **Refresh** first checks whether the existing index can catch up 
 - Checks with no indexed changes usually keep progress in RAM. Real edits and occasional progress checkpoints save the journal position to limit replay. A restart can safely replay uncommitted progress while Windows retains those records. The app never starts a full rebuild automatically.
 - One desktop per profile can run starting with v0.4.18. Close older builds when switching. System sampling pauses while minimized.
 
+### Controlled write test
+
+On Windows 11, we started v0.4.17 and a local release build of v0.4.18 with independent temporary profiles. Each indexed 500 empty files on NTFS. After startup both indexed a new one-byte file. We then measured each desktop with Windows process I/O counters over two consecutive intervals of about 64 seconds each.
+
+| Workload | v0.4.17 reads / writes (bytes) | v0.4.18 reads / writes (bytes) |
+| --- | ---: | ---: |
+| Append one byte each second for 54 seconds, then wait 10 seconds | 878,128 / 662,288 | 86,148 / 66,124 |
+| Reapply the same timestamps each second for 56 seconds, then wait 8 seconds | 214,708 / 220,012 | 16,516 / 0 |
+
+Both indexes reported the final 55-byte length. The tradeoff is update delay. The newer desktop combined writes that the earlier version processed across multiple checks. These short runs measure the desktop process only. The program generating changes ran separately. A full-drive workload, active System view, large folder moves or rebuilds can produce very different results. This test cannot establish daily SSD wear or a daily write limit.
+
 ## Updating the desktop app
 
 **On v0.4.1 and earlier**, close Better Search and download the Windows executable from the README once. Run it from a folder you can write to. Your index, saved searches and settings stay in the same user profile.
