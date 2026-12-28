@@ -9,6 +9,7 @@ mod icons;
 mod monitor;
 mod overlay;
 mod results;
+mod tasks;
 mod video;
 use dashboard::{STATE, TAB};
 mod ui;
@@ -116,6 +117,28 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
             ) != 0
             {
                 PostMessageW(h, ACTION, 97, 0);
+            }
+            0
+        }
+        WM_CONTEXTMENU if TAB.get() == 52 && w as HWND == h && l != -1 => {
+            let point = POINT {
+                x: l as i16 as i32,
+                y: (l >> 16) as i16 as i32,
+            };
+            let mut pt = point;
+            ScreenToClient(h, &mut pt);
+            pt.x -= ui::left();
+            pt.y += 48;
+            if let Some(target) = STATE.with_borrow(|b| b.task(pt)) {
+                if let Err(e) = tasks::menu(h, point, target) {
+                    MessageBoxW(
+                        h,
+                        wide(&format!("{e:#}")).as_ptr(),
+                        w!("Process action"),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+                InvalidateRect(h, nil(), 0);
             }
             0
         }
@@ -2110,6 +2133,7 @@ unsafe fn run() -> anyhow::Result<()> {
             DispatchMessageW(&msg);
         }
     }
+    STATE.with_borrow_mut(|b| b.pauses = tasks::Pauses::default());
     drop(player);
     watch.fetch_add(1, Ordering::Relaxed);
     UnregisterHotKey(h, 1);

@@ -69,6 +69,7 @@ const UNROLL: f32 = 0.78;
 #[derive(Default)]
 pub struct Board {
     pub icons: icons::Icons,
+    pub pauses: tasks::Pauses,
     pub folder: Folder,
     capacities: Vec<(String, f64, Option<i64>)>,
     pub error: String,
@@ -281,6 +282,7 @@ impl Board {
             now,
             [s.cpu, Some(ram), s.gpu, share(s.dedicated, s.capacity)],
         ));
+        self.pauses.cleanup();
         self.system = s;
         self.last_system = Some(Instant::now());
         self.sort();
@@ -379,6 +381,36 @@ impl Board {
             nPage: cap as u32,
             nPos: self.first as i32,
             ..Default::default()
+        }
+    }
+    pub fn task(&self, point: POINT) -> Option<tasks::Target> {
+        let rows = &self.system.processes;
+        match self.target(point)? {
+            Jump::Group(pid, start) => {
+                let group = self
+                    .system
+                    .groups
+                    .iter()
+                    .find(|g| (g.total.pid, g.total.created) == (pid, start))?;
+                Some(tasks::Target {
+                    name: group.total.name.clone(),
+                    primary: (pid, start),
+                    members: group
+                        .members
+                        .iter()
+                        .map(|&i| (rows[i].pid, rows[i].created))
+                        .collect(),
+                })
+            }
+            Jump::Inspect(pid, start) => {
+                let p = rows.iter().find(|p| (p.pid, p.created) == (pid, start))?;
+                Some(tasks::Target {
+                    name: p.name.clone(),
+                    primary: (pid, start),
+                    members: vec![(pid, start)],
+                })
+            }
+            _ => None,
         }
     }
     fn target(&self, pt: POINT) -> Option<Jump> {
@@ -1272,9 +1304,27 @@ unsafe fn system(dc: HDC, x: i32, y: i32, b: &mut Board) {
         } else {
             card
         };
+        let paused = match entry {
+            ProcessRow::Group(i) => s.groups[i].members.iter().any(|&j| {
+                let p = &s.processes[j];
+                b.pauses.contains((p.pid, p.created))
+            }),
+            _ => b.pauses.contains((p.pid, p.created)),
+        };
         let child = matches!(entry, ProcessRow::Member(_));
         let icon_x = if child { 89 } else { 65 };
-        let name_x = icon_x + 25;
+        let mut name_x = icon_x + 25;
+        if paused {
+            let color = if ui::THEME.get() == 2 {
+                0x995500
+            } else {
+                0xfac269
+            };
+            for dx in [0, 6] {
+                fill(dc, rect(name_x + dx, top + 10, 4, 12), color, 2);
+            }
+            name_x += 17;
+        }
         if let ProcessRow::Group(index) = entry {
             let open = b.expanded.contains(&(p.pid, p.created));
             ui::icon(

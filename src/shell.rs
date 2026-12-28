@@ -113,7 +113,7 @@ fn payload(path: &str, file: bool) -> Vec<u16> {
     }
     data
 }
-unsafe fn clipboard(h: HWND, path: &str, file: bool) -> anyhow::Result<()> {
+pub(super) unsafe fn clipboard(h: HWND, path: &str, file: bool) -> anyhow::Result<()> {
     let data = payload(path, file);
     let mem = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
     anyhow::ensure!(!mem.is_null(), "Clipboard allocation failed");
